@@ -20,12 +20,9 @@ env:
 jobs:
   build:
     timeout-minutes: 120
-    # Fork PRs are skipped: this job runs npm lifecycle scripts from the PR
-    # tree, which must never execute attacker-controlled code on ARC.
+    # Fork PRs are skipped: this job runs npm lifecycle scripts from the PR tree.
     if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.head.repo.fork }}
-    # Keep trusted build/test execution on the on-prem ARC pool. GitHub-hosted
-    # runners are reserved for the trusted npm publish jobs below.
-    runs-on: {group: default-tools, labels: arc-light}
+    runs-on: ubuntu-latest
     permissions:
       contents: read
     steps:
@@ -270,9 +267,9 @@ jobs:
   # artifact-surface check and is deliberately NOT this mechanism.
   privacy:
     timeout-minutes: 120
-    # Fork PRs are skipped for the same ARC trust boundary as build.
+    # Fork PRs are skipped, as in build.
     if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.head.repo.fork }}
-    runs-on: {group: default-tools, labels: arc-light}
+    runs-on: ubuntu-latest
     permissions:
       contents: read
     steps:
