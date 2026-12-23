@@ -20,8 +20,7 @@ env:
 jobs:
   build:
     timeout-minutes: 120
-    # Fork PRs are skipped: this job runs npm lifecycle scripts from the PR tree.
-    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.head.repo.fork }}
+    # Runs fork PR code: keep this job hosted, read-only and free of secrets.
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -267,8 +266,6 @@ jobs:
   # artifact-surface check and is deliberately NOT this mechanism.
   privacy:
     timeout-minutes: 120
-    # Fork PRs are skipped, as in build.
-    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.head.repo.fork }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
