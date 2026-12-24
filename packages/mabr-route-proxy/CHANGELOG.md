@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- RaptorQ recovery drops an unfinished object whose newest symbol is older than
+  5 s, so a later object that reuses its TOI is no longer decoded from a mix of
+  old and new symbols (BLO-65853).
+
 ## 0.3.0
 
 ### Added (opt-in, default OFF)

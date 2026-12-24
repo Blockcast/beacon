@@ -464,6 +464,7 @@ interface RouteRaptorQObject extends RouteRaptorQGeometry {
   contentLocation: string;
   blocks: Map<number, RouteRaptorQBlock>;
   seen: Set<string>;
+  lastSymbolAt: number;
 }
 
 const MAX_RFC6330_TRANSFER_LENGTH = 0xffffffffff;
@@ -473,6 +474,8 @@ const DEFAULT_MAX_RAPTORQ_OBJECTS = 32;
 const DEFAULT_MAX_RAPTORQ_OBJECT_BYTES = 64 * 1024 * 1024;
 const DEFAULT_MAX_RAPTORQ_BLOCKS = 4096;
 const DEFAULT_MAX_RAPTORQ_SYMBOLS = 262144;
+// Longer than the gaps inside one object (the live sender spreads a segment over up to 2 s).
+const MAX_RAPTORQ_SYMBOL_GAP_MS = 5000;
 
 function raptorqGeometry(packet: RouteRaptorQPacket, options: {
   maxObjectBytes: number;
@@ -689,6 +692,12 @@ export class RouteRaptorQCollector {
       }
       key = objectKey(packet);
       let object = this.#objects.get(key);
+      const now = performance.now();
+      // Senders reuse TOIs: symbols this old belong to an earlier object and would corrupt the new one.
+      if (object && now - object.lastSymbolAt > MAX_RAPTORQ_SYMBOL_GAP_MS) {
+        this.reset(key);
+        object = undefined;
+      }
       const geometry = raptorqGeometry(packet, {
         maxObjectBytes: this.#maxObjectBytes,
         maxBlocksPerObject: this.#maxBlocksPerObject,
@@ -711,9 +720,11 @@ export class RouteRaptorQCollector {
           contentLocation: packet.contentLocation,
           blocks: new Map(),
           seen: new Set(),
+          lastSymbolAt: now,
         };
         this.#objects.set(key, object);
       }
+      object.lastSymbolAt = now;
       if (!object.contentLocation && packet.contentLocation) object.contentLocation = packet.contentLocation;
       if (!object.contentType && packet.contentType) object.contentType = packet.contentType;
       if (!object.sourceIP && packet.sourceIP) object.sourceIP = packet.sourceIP;
