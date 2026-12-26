@@ -15,7 +15,9 @@
 - A first RaptorQ symbol of the wrong size no longer blocks later good ones
   when the declared size is stale-small, or when the symbol is oversized and the
   declared size is right. Until a second symbol agrees, a larger symbol, or one
-  of the declared size, replaces it (BLO-67336).
+  of the declared size, takes over, and the displaced symbol comes back if the
+  next one agrees with it. A symbol big enough to be the whole object never
+  takes over (BLO-67336).
 
 ## 0.3.0
 

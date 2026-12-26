@@ -464,6 +464,8 @@ interface RouteRaptorQObject extends RouteRaptorQGeometry {
   contentLocation: string;
   blocks: Map<number, RouteRaptorQBlock>;
   seen: Set<string>;
+  // The one-symbol object this one took over from.
+  displaced?: RouteRaptorQObject;
 }
 
 const MAX_RFC6330_TRANSFER_LENGTH = 0xffffffffff;
@@ -669,6 +671,12 @@ function drainRaptorQ(exports: RouteWasmExports, collector: RouteRaptorQCollecto
   }
 }
 
+function freeDecoders(object: RouteRaptorQObject): void {
+  for (const block of object.blocks.values()) {
+    try { block.decoder?.free(); } catch { /* a failed decoder is already unusable */ }
+  }
+}
+
 export class RouteRaptorQCollector {
   readonly #module: RouteRaptorQWasmModule;
   readonly #maxObjects: number;
@@ -718,12 +726,24 @@ export class RouteRaptorQCollector {
       key = objectKey(packet);
       let object = this.#objects.get(key);
       if (packet.sbn >= geometry.expectedBlocks || (geometry.maxNumEs > 0 && packet.esi >= geometry.maxNumEs)) return;
-      // One symbol does not settle the size: a larger one, or one of the declared size, replaces it.
+      // One symbol does not settle the size: a larger one, or one of the declared size, takes over,
+      // and the object set aside comes back if the next symbol agrees with it instead.
       // shortcut: two bad symbols of one size still settle it; needs a trustworthy size from the parser.
-      if (object?.seen.size === 1 && geometry.symbolSize !== object.symbolSize &&
-          (geometry.symbolSize > object.symbolSize || matchesDeclaredSize)) {
-        this.reset(key);
-        object = undefined;
+      let displaced: RouteRaptorQObject | undefined;
+      if (object?.seen.size === 1 && geometry.symbolSize !== object.symbolSize) {
+        if (object.displaced && sameGeometry(object.displaced, geometry)) {
+          freeDecoders(object);
+          object = object.displaced;
+          this.#objects.set(key, object);
+        } else if ((geometry.symbolSize > object.symbolSize || matchesDeclaredSize) &&
+            // Never one that would complete the object by itself: nothing checks the bytes.
+            geometry.symbolSize < geometry.transferLength) {
+          if (object.displaced) freeDecoders(object.displaced);
+          object.displaced = undefined;
+          displaced = object;
+          this.#objects.delete(key);
+          object = undefined;
+        }
       }
       if (object) {
         if (!sameGeometry(object, geometry)) return;
@@ -741,6 +761,7 @@ export class RouteRaptorQCollector {
           contentLocation: packet.contentLocation,
           blocks: new Map(),
           seen: new Set(),
+          displaced,
         };
         this.#objects.set(key, object);
       }
@@ -803,9 +824,8 @@ export class RouteRaptorQCollector {
     const object = this.#objects.get(key);
     if (!object) return;
     this.#objects.delete(key);
-    for (const block of object.blocks.values()) {
-      try { block.decoder?.free(); } catch { /* a failed decoder is already unusable */ }
-    }
+    freeDecoders(object);
+    if (object.displaced) freeDecoders(object.displaced);
   }
 
   evictOldest(): void {
