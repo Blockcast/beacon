@@ -9,6 +9,8 @@
   hand over wrong bytes with integrity 100 (BLO-67297). Finite and file-mode
   repair of a short block is still not handled.
 - A RaptorQ source block of more than 8192 symbols is now refused.
+- A truncated RaptorQ symbol no longer discards the symbols already collected
+  for an object, or blocks later good ones (BLO-67329).
 
 ## 0.3.0
 
