@@ -562,9 +562,9 @@ function blockByteLength(object: RouteRaptorQObject, sbn: number): number {
 }
 
 function makeBlockDecoder(module: RouteRaptorQWasmModule, object: RouteRaptorQObject, sbn: number): RouteRaptorQDecoderHandle {
-  // Blockcast's sender encodes each block as its own RFC 6330 object of MaxSbLen
-  // symbols, zero-padding a short final block. Decode one SBN at a time and
-  // normalize its SBN to zero below.
+  // Each block is decoded as its own RFC 6330 object of MaxSbLen symbols, a short
+  // final block zero-padded. Decode one SBN at a time and normalize its SBN to
+  // zero below.
   const decoder = module.RaptorQDecoder.with_params(
     BigInt(object.blockLength),
     object.symbolSize,
@@ -695,7 +695,7 @@ export class RouteRaptorQCollector {
     try {
       if (packet.symbol.length === 0 || !Number.isSafeInteger(packet.sbn) || packet.sbn < 0 || packet.sbn > MAX_RFC6330_SBN ||
           packet.esi < 0 || packet.esi > MAX_RFC6330_ESI) return;
-      // The object's last source symbol can arrive short; the sender encodes it zero-padded.
+      // The object's last source symbol can arrive short; it is decoded zero-padded.
       if (packet.symbol.length < packet.symbolSize && packet.symbolSize <= 0xffff && packet.esi < packet.maxSbLen &&
           packet.sbn * packet.maxSbLen + packet.esi === Math.ceil(packet.transferLength / packet.symbolSize) - 1 &&
           packet.symbol.length === packet.transferLength - (packet.sbn * packet.maxSbLen + packet.esi) * packet.symbolSize) {
