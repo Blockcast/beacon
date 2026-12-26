@@ -7,6 +7,11 @@
 - RaptorQ recovery drops an unfinished object whose newest symbol is older than
   5 s, so a later object that reuses its TOI is no longer decoded from a mix of
   old and new symbols (BLO-65853).
+- RaptorQ recovery from live (stream-mode) repair now rebuilds a short last
+  block, and an object smaller than one block, to the exact bytes. It used to
+  hand over wrong bytes with integrity 100 (BLO-67297). Finite and file-mode
+  repair of a short block is still not handled.
+- A RaptorQ source block of more than 8192 symbols is now refused.
 
 ## 0.3.0
 

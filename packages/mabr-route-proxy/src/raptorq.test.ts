@@ -196,13 +196,13 @@ test('recovers a lost ROUTE object from a repair symbol and serves it by Content
   await session.stop();
 });
 
-test('uses wire symbol bytes and clamps stale FDT geometry', async () => {
+test('uses wire symbol bytes over a stale FDT symbol size', async () => {
   const route = routeFixture();
   const gateway = gatewayFixture();
   const fec = fakeRaptorQModule();
   route.setPackets([
-    packet({ esi: 0, symbolSize: 1, maxSbLen: 65535 }),
-    packet({ esi: 1, symbolSize: 1, maxSbLen: 65535 }),
+    packet({ esi: 0, symbolSize: 1 }),
+    packet({ esi: 1, symbolSize: 1 }),
   ]);
   const session = createRouteMabrSession({
     gateway: gateway.gateway,
@@ -280,6 +280,120 @@ test('rejects an out-of-range RaptorQ source block number', async () => {
   await session.stop();
 });
 
+const T = 8;
+const K = 32;
+
+// XOR parity standing in for RaptorQ: like it, the repair symbol rebuilds a lost source
+// symbol only if the decoder has the encoder's K and the sender's zero padding.
+class ParityDecoder {
+  readonly k: number;
+  readonly symbols = new Map<number, Uint8Array>();
+  constructor(k: number) { this.k = k; }
+  static with_params(length: bigint, symbolSize: number): ParityDecoder {
+    return new ParityDecoder(Math.ceil(Number(length) / symbolSize));
+  }
+  add_packet(value: Uint8Array): boolean {
+    this.symbols.set((value[1] << 16) | (value[2] << 8) | value[3], value.slice(4));
+    return this.is_complete();
+  }
+  is_complete(): boolean { return this.symbols.size >= this.k; }
+  get_result(): Uint8Array {
+    const lost = new Uint8Array(T).fill(this.k);
+    for (const symbol of this.symbols.values()) symbol.forEach((byte, i) => { lost[i] ^= byte; });
+    const result = new Uint8Array(this.k * T);
+    for (let esi = 0; esi < this.k; esi++) result.set(this.symbols.get(esi) ?? lost, esi * T);
+    return result;
+  }
+  free(): void {}
+}
+
+for (const [name, length] of [['a one-block object', 2 * T + 3], ['a short last block', K * T + 2 * T + 3]] as const) {
+  for (const lose of [true, false]) {
+    test(`decodes ${name} as the sender encodes it, ${lose ? 'one source symbol lost' : 'no loss'}`, async () => {
+      const route = routeFixture();
+      const gateway = gatewayFixture();
+      const data = Uint8Array.from({ length }, (_, index) => index % 251);
+      const symbol = (sbn: number, esi: number, bytes: Uint8Array) => packet({
+        sbn, esi, symbol: bytes, transferLength: length, symbolSize: T, maxSbLen: K, maxNumEs: K + 8,
+      });
+      const packets: SymbolPacket[] = [];
+      for (let sbn = 0; sbn * K * T < length; sbn++) {
+        const block = data.subarray(sbn * K * T, (sbn + 1) * K * T);
+        // Last symbol first: it is short, and must not set the object's symbol size.
+        for (let esi = Math.ceil(block.length / T) - 1; esi >= 0; esi--) {
+          if (lose && block.length < K * T && esi === 1) continue;
+          packets.push(symbol(sbn, esi, block.subarray(esi * T, (esi + 1) * T)));
+        }
+        const parity = new Uint8Array(T).fill(K);
+        block.forEach((byte, i) => { parity[i % T] ^= byte; });
+        packets.push(symbol(sbn, K, parity));
+      }
+      route.setPackets(packets);
+      const recovered: Uint8Array[] = [];
+      const session = createRouteMabrSession({
+        gateway: gateway.gateway,
+        wasm: { exports: route.exports },
+        group: '239.21.4.1',
+        port: 5004,
+        raptorq: { wasm: { RaptorQDecoder: ParityDecoder }, onRecovered: (object) => recovered.push(object.data) },
+      });
+      await session.start();
+      gateway.deliver();
+      assert.deepEqual(recovered, [data]);
+      await session.stop();
+    });
+  }
+}
+
+for (const [name, maxSbLen, symbols] of [
+  ['refuses a source block too large to pad', 8193, [new Uint8Array(T)]],
+  ['does not pad a truncated last symbol', 2, [new Uint8Array(T), new Uint8Array(3)]],
+] as const) {
+  test(name, async () => {
+    const route = routeFixture();
+    const gateway = gatewayFixture();
+    const transferLength = symbols.length === 1 ? T : T + 6;
+    route.setPackets(symbols.map((symbol, esi) => packet({ esi, symbol, transferLength, symbolSize: T, maxSbLen })));
+    const recovered: Uint8Array[] = [];
+    const session = createRouteMabrSession({
+      gateway: gateway.gateway,
+      wasm: { exports: route.exports },
+      group: '239.21.4.1',
+      port: 5004,
+      raptorq: { wasm: { RaptorQDecoder: ParityDecoder }, onRecovered: (object) => recovered.push(object.data) },
+    });
+    await session.start();
+    gateway.deliver();
+    assert.deepEqual(recovered, []);
+    await session.stop();
+  });
+}
+
+test('frees the decoder when feeding the padding throws', async () => {
+  let freed = 0;
+  class ThrowingDecoder {
+    static with_params(): ThrowingDecoder { return new ThrowingDecoder(); }
+    add_packet(): boolean { throw new Error('boom'); }
+    is_complete(): boolean { return false; }
+    get_result(): Uint8Array { return new Uint8Array(); }
+    free(): void { freed += 1; }
+  }
+  const route = routeFixture();
+  const gateway = gatewayFixture();
+  route.setPackets([packet({ symbol: new Uint8Array(T), transferLength: T, symbolSize: T, maxSbLen: 2 })]);
+  const session = createRouteMabrSession({
+    gateway: gateway.gateway,
+    wasm: { exports: route.exports },
+    group: '239.21.4.1',
+    port: 5004,
+    raptorq: { wasm: { RaptorQDecoder: ThrowingDecoder } },
+  });
+  await session.start();
+  gateway.deliver();
+  assert.equal(freed, 1);
+  await session.stop();
+});
+
 test('accepts the widened ROUTE source block number', async () => {
   const route = routeFixture();
   const gateway = gatewayFixture();
@@ -328,9 +442,8 @@ test('supports multi-block geometry and a partial final object', async () => {
   gateway.deliver();
   assert.deepEqual([...new Uint8Array(await (await session.fetch('https://player.test/live/partial.m4s')).arrayBuffer())], [1, 2, 3, 4, 5, 6]);
   assert.deepEqual([...fec.decoders[0].oti], [0, 0, 0, 0, 4, 0, 0, 4, 1, 0, 1, 1]);
-  // The sender encodes the short final block K'-native: its decoder takes the
-  // block's 2 real bytes, not MaxSbLen symbols (BLO-51223).
-  assert.deepEqual([...fec.decoders[1].oti], [0, 0, 0, 0, 2, 0, 0, 4, 1, 0, 1, 1]);
+  // The short final block is still MaxSbLen symbols long to the decoder.
+  assert.deepEqual([...fec.decoders[1].oti], [0, 0, 0, 0, 4, 0, 0, 4, 1, 0, 1, 1]);
   await session.stop();
 });
 

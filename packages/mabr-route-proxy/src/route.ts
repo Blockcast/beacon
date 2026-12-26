@@ -474,8 +474,11 @@ const DEFAULT_MAX_RAPTORQ_OBJECTS = 32;
 const DEFAULT_MAX_RAPTORQ_OBJECT_BYTES = 64 * 1024 * 1024;
 const DEFAULT_MAX_RAPTORQ_BLOCKS = 4096;
 const DEFAULT_MAX_RAPTORQ_SYMBOLS = 262144;
-// Longer than the gaps inside one object (the live sender spreads a segment over up to 2 s).
+// Longer than the gaps inside one object.
 const MAX_RAPTORQ_SYMBOL_GAP_MS = 5000;
+// Each block decoder is fed up to this many padding symbols synchronously, so it is
+// far below RFC 6330's 56403. A larger block is refused: clamping changes the codeword.
+const MAX_RAPTORQ_BLOCK_SYMBOLS = 8192;
 
 function raptorqGeometry(packet: RouteRaptorQPacket, options: {
   maxObjectBytes: number;
@@ -491,10 +494,7 @@ function raptorqGeometry(packet: RouteRaptorQPacket, options: {
   const numSubBlks = packet.numSubBlks || 1;
   const symAlignParam = packet.symAlignParam || 8;
   const totalSourceSymbols = Math.ceil(transferLength / symbolSize);
-  // The parser may carry the source-plane K while a repair symbol carries a
-  // single-block RaptorQ object. Clamp that stale K to this object's source
-  // symbol count before constructing the browser decoder.
-  const maxSbLen = packet.maxSbLen > totalSourceSymbols ? totalSourceSymbols : packet.maxSbLen;
+  const maxSbLen = packet.maxSbLen;
   const maxNumEs = packet.maxNumEs;
   if (!Number.isSafeInteger(transferLength) || transferLength < 1 || transferLength > MAX_RFC6330_TRANSFER_LENGTH) {
     throw new RangeError('invalid RaptorQ transfer length');
@@ -511,7 +511,7 @@ function raptorqGeometry(packet: RouteRaptorQPacket, options: {
   if (!Number.isSafeInteger(symAlignParam) || symAlignParam < 1 || symAlignParam > 0xff || symbolSize % symAlignParam !== 0) {
     throw new RangeError('invalid RaptorQ symbol alignment');
   }
-  if (!Number.isSafeInteger(maxSbLen) || maxSbLen < 1 || maxSbLen > 0xffff) {
+  if (!Number.isSafeInteger(maxSbLen) || maxSbLen < 1 || maxSbLen > MAX_RAPTORQ_BLOCK_SYMBOLS) {
     throw new RangeError('invalid RaptorQ source block length');
   }
   if (!Number.isSafeInteger(maxNumEs) || maxNumEs < 0 || maxNumEs > MAX_RFC6330_ESI + 1) {
@@ -562,20 +562,31 @@ function blockByteLength(object: RouteRaptorQObject, sbn: number): number {
 }
 
 function makeBlockDecoder(module: RouteRaptorQWasmModule, object: RouteRaptorQObject, sbn: number): RouteRaptorQDecoderHandle {
-  // Blockcast's sender encodes each block of MaxSbLen symbols as its own RFC
-  // 6330 object, the final block K'-native short (K = ceil(bytes / T)). Decode
-  // one SBN at a time with that block's byte length and normalize its SBN to
-  // zero below.
-  return module.RaptorQDecoder.with_params(
-    BigInt(blockByteLength(object, sbn)),
+  // Blockcast's sender encodes each block as its own RFC 6330 object of MaxSbLen
+  // symbols, zero-padding a short final block. Decode one SBN at a time and
+  // normalize its SBN to zero below.
+  const decoder = module.RaptorQDecoder.with_params(
+    BigInt(object.blockLength),
     object.symbolSize,
     1,
     object.numSubBlks,
     object.symAlignParam,
   );
+  // The padding is never sent, so the decoder starts with it.
+  const zeros = new Uint8Array(object.symbolSize);
+  try {
+    for (let esi = Math.ceil(blockByteLength(object, sbn) / object.symbolSize); esi < object.maxSbLen; esi++) {
+      decoder.add_packet(makeEncodingPacket({ esi, symbol: zeros }));
+    }
+  } catch (error) {
+    // Not in object.blocks yet, so reset() cannot free it.
+    decoder.free();
+    throw error;
+  }
+  return decoder;
 }
 
-function makeEncodingPacket(packet: RouteRaptorQPacket): Uint8Array {
+function makeEncodingPacket(packet: Pick<RouteRaptorQPacket, 'esi' | 'symbol'>): Uint8Array {
   // fec-raptorq's decoder ABI uses a four-byte RFC 6330 ID. ROUTE's current
   // encoding-6 wire ID is eight bytes, so normalize the block number to zero
   // for this per-block decoder while preserving the full ID on the packet.
@@ -684,6 +695,14 @@ export class RouteRaptorQCollector {
     try {
       if (packet.symbol.length === 0 || !Number.isSafeInteger(packet.sbn) || packet.sbn < 0 || packet.sbn > MAX_RFC6330_SBN ||
           packet.esi < 0 || packet.esi > MAX_RFC6330_ESI) return;
+      // The object's last source symbol can arrive short; the sender encodes it zero-padded.
+      if (packet.symbol.length < packet.symbolSize && packet.symbolSize <= 0xffff && packet.esi < packet.maxSbLen &&
+          packet.sbn * packet.maxSbLen + packet.esi === Math.ceil(packet.transferLength / packet.symbolSize) - 1 &&
+          packet.symbol.length === packet.transferLength - (packet.sbn * packet.maxSbLen + packet.esi) * packet.symbolSize) {
+        const symbol = new Uint8Array(packet.symbolSize);
+        symbol.set(packet.symbol);
+        packet = { ...packet, symbol };
+      }
       // The symbol bytes are the authoritative wire size. Older route.wasm
       // objects can retain the source FDT's ESLen while exposing a repair
       // symbol with its RaptorQ FTI size.
