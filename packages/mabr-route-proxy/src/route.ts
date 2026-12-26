@@ -473,6 +473,9 @@ const DEFAULT_MAX_RAPTORQ_OBJECTS = 32;
 const DEFAULT_MAX_RAPTORQ_OBJECT_BYTES = 64 * 1024 * 1024;
 const DEFAULT_MAX_RAPTORQ_BLOCKS = 4096;
 const DEFAULT_MAX_RAPTORQ_SYMBOLS = 262144;
+// Each block decoder is fed up to this many padding symbols synchronously, so it is
+// far below RFC 6330's 56403. A larger block is refused: clamping changes the codeword.
+const MAX_RAPTORQ_BLOCK_SYMBOLS = 8192;
 
 function raptorqGeometry(packet: RouteRaptorQPacket, options: {
   maxObjectBytes: number;
@@ -505,7 +508,7 @@ function raptorqGeometry(packet: RouteRaptorQPacket, options: {
   if (!Number.isSafeInteger(symAlignParam) || symAlignParam < 1 || symAlignParam > 0xff || symbolSize % symAlignParam !== 0) {
     throw new RangeError('invalid RaptorQ symbol alignment');
   }
-  if (!Number.isSafeInteger(maxSbLen) || maxSbLen < 1 || maxSbLen > 0xffff) {
+  if (!Number.isSafeInteger(maxSbLen) || maxSbLen < 1 || maxSbLen > MAX_RAPTORQ_BLOCK_SYMBOLS) {
     throw new RangeError('invalid RaptorQ source block length');
   }
   if (!Number.isSafeInteger(maxNumEs) || maxNumEs < 0 || maxNumEs > MAX_RFC6330_ESI + 1) {
@@ -685,7 +688,8 @@ export class RouteRaptorQCollector {
           packet.esi < 0 || packet.esi > MAX_RFC6330_ESI) return;
       // The object's last source symbol can arrive short; the sender encodes it zero-padded.
       if (packet.symbol.length < packet.symbolSize && packet.symbolSize <= 0xffff && packet.esi < packet.maxSbLen &&
-          packet.sbn * packet.maxSbLen + packet.esi === Math.ceil(packet.transferLength / packet.symbolSize) - 1) {
+          packet.sbn * packet.maxSbLen + packet.esi === Math.ceil(packet.transferLength / packet.symbolSize) - 1 &&
+          packet.symbol.length === packet.transferLength - (packet.sbn * packet.maxSbLen + packet.esi) * packet.symbolSize) {
         const symbol = new Uint8Array(packet.symbolSize);
         symbol.set(packet.symbol);
         packet = { ...packet, symbol };

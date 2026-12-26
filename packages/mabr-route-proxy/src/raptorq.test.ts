@@ -345,6 +345,30 @@ for (const [name, length] of [['a one-block object', 2 * T + 3], ['a short last 
   }
 }
 
+for (const [name, maxSbLen, symbols] of [
+  ['refuses a source block too large to pad', 8193, [new Uint8Array(T)]],
+  ['does not pad a truncated last symbol', 2, [new Uint8Array(T), new Uint8Array(3)]],
+] as const) {
+  test(name, async () => {
+    const route = routeFixture();
+    const gateway = gatewayFixture();
+    const transferLength = symbols.length === 1 ? T : T + 6;
+    route.setPackets(symbols.map((symbol, esi) => packet({ esi, symbol, transferLength, symbolSize: T, maxSbLen })));
+    const recovered: Uint8Array[] = [];
+    const session = createRouteMabrSession({
+      gateway: gateway.gateway,
+      wasm: { exports: route.exports },
+      group: '239.21.4.1',
+      port: 5004,
+      raptorq: { wasm: { RaptorQDecoder: ParityDecoder }, onRecovered: (object) => recovered.push(object.data) },
+    });
+    await session.start();
+    gateway.deliver();
+    assert.deepEqual(recovered, []);
+    await session.stop();
+  });
+}
+
 test('accepts the widened ROUTE source block number', async () => {
   const route = routeFixture();
   const gateway = gatewayFixture();
