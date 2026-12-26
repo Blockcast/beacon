@@ -702,6 +702,7 @@ export class RouteRaptorQCollector {
       }
       // No other symbol may be short: it was truncated, and must not set the symbol size.
       if (packet.symbol.length < packet.symbolSize) return;
+      const matchesDeclaredSize = packet.symbol.length === packet.symbolSize;
       // A longer symbol is the authoritative wire size. Older route.wasm
       // objects can retain the source FDT's ESLen while exposing a repair
       // symbol with its RaptorQ FTI size.
@@ -717,6 +718,13 @@ export class RouteRaptorQCollector {
       key = objectKey(packet);
       let object = this.#objects.get(key);
       if (packet.sbn >= geometry.expectedBlocks || (geometry.maxNumEs > 0 && packet.esi >= geometry.maxNumEs)) return;
+      // One symbol does not settle the size: a larger one, or one of the declared size, replaces it.
+      // shortcut: two bad symbols of one size still settle it; needs a trustworthy size from the parser.
+      if (object?.seen.size === 1 && geometry.symbolSize !== object.symbolSize &&
+          (geometry.symbolSize > object.symbolSize || matchesDeclaredSize)) {
+        this.reset(key);
+        object = undefined;
+      }
       if (object) {
         if (!sameGeometry(object, geometry)) return;
       } else {

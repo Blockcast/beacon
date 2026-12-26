@@ -12,6 +12,10 @@
 - A truncated RaptorQ symbol no longer discards the symbols already collected
   for an object. When the declared symbol size is right, it no longer blocks
   later good ones either (BLO-67329).
+- A first RaptorQ symbol of the wrong size no longer blocks later good ones
+  when the declared size is stale-small, or when the symbol is oversized and the
+  declared size is right. Until a second symbol agrees, a larger symbol, or one
+  of the declared size, replaces it (BLO-67336).
 
 ## 0.3.0
 
