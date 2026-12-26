@@ -282,8 +282,8 @@ for (const [location, base64] of Object.entries(assets)) {
 // The HLS segment is outside the derived pass's /dash/ scope.
 if (fecPass) {
   // Mirror the deployed staging sender (route/sender.go): source on the
-  // byte-offset flow, and per source block of K symbols (the final block
-  // K'-native short) RFC 6330 repair on the RepairFlow group under the same
+  // byte-offset flow, and per source block of K symbols (a short final block
+  // zero-padded to K) RFC 6330 repair on the RepairFlow group under the same
   // TOI, with the 8-byte [SBN:32][0:8|ESI:24] payload ID, then a header-only
   // close. One dropped 1200-byte source packet loses two T=1344 symbols of
   // block 0, which only the repair plane can restore.
@@ -296,7 +296,8 @@ if (fecPass) {
   let repairSymbols = 0;
   sendObject(fixture.mediaGroup, fecToi, 8, recovered, { dropPacket: 1, close: false });
   for (let sbn = 0; sbn * blockBytes < recovered.length; sbn++) {
-    const block = recovered.subarray(sbn * blockBytes, Math.min((sbn + 1) * blockBytes, recovered.length));
+    const block = new Uint8Array(blockBytes);
+    block.set(recovered.subarray(sbn * blockBytes, (sbn + 1) * blockBytes));
     const encoder = new rqModule.RaptorQEncoder(block, T, repairPerBlock, 1, 1, 8);
     const repair = encoder.get_repair_packets(0, 0, repairPerBlock);
     const packetSize = encoder.packet_size();

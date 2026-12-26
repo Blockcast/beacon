@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- RaptorQ recovery now rebuilds a short last block, and an object smaller than
+  one block, to the exact bytes. It used to hand over wrong bytes with
+  integrity 100 (BLO-67297).
+
 ## 0.3.0
 
 ### Added (opt-in, default OFF)
