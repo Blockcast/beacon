@@ -10,7 +10,8 @@
   repair of a short block is still not handled.
 - A RaptorQ source block of more than 8192 symbols is now refused.
 - A truncated RaptorQ symbol no longer discards the symbols already collected
-  for an object, or blocks later good ones (BLO-67329).
+  for an object. When the declared symbol size is right, it no longer blocks
+  later good ones either (BLO-67329).
 
 ## 0.3.0
 
