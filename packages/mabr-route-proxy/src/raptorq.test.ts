@@ -293,7 +293,9 @@ class ParityDecoder {
     return new ParityDecoder(Math.ceil(Number(length) / symbolSize));
   }
   add_packet(value: Uint8Array): boolean {
-    this.symbols.set((value[1] << 16) | (value[2] << 8) | value[3], value.slice(4));
+    const position = (value[1] << 16) | (value[2] << 8) | value[3];
+    // One parity symbol, at position K: a later repair position carries nothing it can use.
+    if (position <= this.k) this.symbols.set(position, value.slice(4));
     return this.is_complete();
   }
   is_complete(): boolean { return this.symbols.size >= this.k; }
@@ -308,8 +310,8 @@ class ParityDecoder {
 }
 
 for (const [name, length] of [['a one-block object', 2 * T + 3], ['a short last block', K * T + 2 * T + 3]] as const) {
-  for (const lose of [true, false]) {
-    test(`decodes ${name} as the sender encodes it, ${lose ? 'one source symbol lost' : 'no loss'}`, async () => {
+  for (const [mode, lose] of [['live', true], ['live', false], ['finite', true], ['finite', false]] as const) {
+    test(`decodes ${name} as the sender encodes it (${mode} repair), ${lose ? 'one source symbol lost' : 'no loss'}`, async () => {
       const route = routeFixture();
       const gateway = gatewayFixture();
       const data = Uint8Array.from({ length }, (_, index) => index % 251);
@@ -326,7 +328,8 @@ for (const [name, length] of [['a one-block object', 2 * T + 3], ['a short last 
         }
         const parity = new Uint8Array(T).fill(K);
         block.forEach((byte, i) => { parity[i % T] ^= byte; });
-        packets.push(symbol(sbn, K, parity));
+        // The parity is codeword symbol K. Finite and file-mode repair numbers it from the block's own count.
+        packets.push(symbol(sbn, mode === 'finite' ? Math.ceil(block.length / T) : K, parity));
       }
       route.setPackets(packets);
       const recovered: Uint8Array[] = [];
@@ -344,6 +347,40 @@ for (const [name, length] of [['a one-block object', 2 * T + 3], ['a short last 
     });
   }
 }
+
+test('re-reads a short block once a repair ESI below MaxSbLen shows it is finite repair', async () => {
+  const route = routeFixture();
+  const gateway = gatewayFixture();
+  const data = Uint8Array.from({ length: K * T + (K - 1) * T }, (_, index) => index % 251);
+  const symbol = (sbn: number, esi: number, bytes: Uint8Array) => packet({
+    sbn, esi, symbol: bytes, transferLength: data.length, symbolSize: T, maxSbLen: K, maxNumEs: K + 8,
+  });
+  const sources = (sbn: number) => {
+    const block = data.subarray(sbn * K * T, (sbn + 1) * K * T);
+    return Array.from({ length: block.length / T }, (_, esi) => symbol(sbn, esi, block.subarray(esi * T, (esi + 1) * T)));
+  };
+  const parity = new Uint8Array(T).fill(K);
+  data.subarray(K * T).forEach((byte, i) => { parity[i % T] ^= byte; });
+  route.setPackets([
+    ...sources(1).filter((source) => source.esi !== 1),
+    // Reordered: the second repair symbol (ESI K' + 1 = K) reads as live repair on its own.
+    symbol(1, K, new Uint8Array(T).fill(0xee)),
+    symbol(1, K - 1, parity),
+    ...sources(0),
+  ]);
+  const recovered: Uint8Array[] = [];
+  const session = createRouteMabrSession({
+    gateway: gateway.gateway,
+    wasm: { exports: route.exports },
+    group: '239.21.4.1',
+    port: 5004,
+    raptorq: { wasm: { RaptorQDecoder: ParityDecoder }, onRecovered: (object) => recovered.push(object.data) },
+  });
+  await session.start();
+  gateway.deliver();
+  assert.deepEqual(recovered, [data]);
+  await session.stop();
+});
 
 for (const [name, maxSbLen, symbols] of [
   ['refuses a source block too large to pad', 8193, [new Uint8Array(T)]],

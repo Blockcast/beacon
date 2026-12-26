@@ -451,6 +451,12 @@ interface RouteRaptorQGeometry {
 interface RouteRaptorQBlock {
   decoder: RouteRaptorQDecoderHandle | undefined;
   data: Uint8Array | undefined;
+  /** Source symbols in the block; fewer than maxSbLen only in a short last block. */
+  sourceSymbols: number;
+  /** Added to a repair ESI to get its position in the codeword. */
+  repairShift: number;
+  /** What a short block has received, to decode it again if repairShift changes. */
+  received: Pick<RouteRaptorQPacket, 'esi' | 'symbol'>[];
 }
 
 interface RouteRaptorQObject extends RouteRaptorQGeometry {
@@ -741,12 +747,39 @@ export class RouteRaptorQCollector {
       let block = object.blocks.get(packet.sbn);
       if (!block) {
         if (packet.sbn >= object.expectedBlocks || object.blocks.size >= this.#maxBlocksPerObject) return;
-        block = { decoder: makeBlockDecoder(this.#module, object, packet.sbn), data: undefined };
+        block = {
+          decoder: makeBlockDecoder(this.#module, object, packet.sbn),
+          data: undefined,
+          sourceSymbols: Math.ceil(blockByteLength(object, packet.sbn) / object.symbolSize),
+          repairShift: 0,
+          received: [],
+        };
         object.blocks.set(packet.sbn, block);
       }
+      // Finite and file-mode repair of a short block is numbered from its own symbol count, but
+      // encodes the MaxSbLen codeword. Live repair starts at MaxSbLen, so an ESI in between
+      // proves the former.
+      // shortcut: until such an ESI arrives a finite block is read as live, and can be rebuilt
+      // wrongly; closing that needs the numbering signalled to the collector.
+      let symbols: RouteRaptorQBlock['received'] = [packet];
+      if (!block.repairShift && packet.esi >= block.sourceSymbols && packet.esi < object.maxSbLen) {
+        block.repairShift = object.maxSbLen - block.sourceSymbols;
+        block.decoder?.free();
+        block.decoder = makeBlockDecoder(this.#module, object, packet.sbn);
+        block.data = undefined;
+        symbols = [...block.received, packet];
+        block.received = [];
+      }
       if (block.data) return;
-      let complete = block.decoder?.add_packet(makeEncodingPacket(packet)) ?? false;
-      if (!complete) complete = block.decoder?.is_complete() ?? false;
+      if (!block.repairShift && block.sourceSymbols < object.maxSbLen) {
+        block.received.push({ esi: packet.esi, symbol: new Uint8Array(packet.symbol) });
+      }
+      let complete = false;
+      for (const { esi, symbol } of symbols) {
+        const position = esi < block.sourceSymbols ? esi : esi + block.repairShift;
+        complete = block.decoder!.add_packet(makeEncodingPacket({ esi: position, symbol })) || block.decoder!.is_complete();
+        if (complete) break;
+      }
       if (complete) {
         block.data = new Uint8Array(block.decoder!.get_result()).subarray(0, blockByteLength(object, packet.sbn)).slice();
         block.decoder!.free();

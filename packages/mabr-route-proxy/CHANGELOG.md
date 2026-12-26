@@ -6,8 +6,10 @@
 
 - RaptorQ recovery from live (stream-mode) repair now rebuilds a short last
   block, and an object smaller than one block, to the exact bytes. It used to
-  hand over wrong bytes with integrity 100 (BLO-67297). Finite and file-mode
-  repair of a short block is still not handled.
+  hand over wrong bytes with integrity 100 (BLO-67297).
+- Finite and file-mode repair of a short block is now decoded too (BLO-67325).
+  It is recognised by a repair symbol numbered below the block length; if none
+  arrives before the object completes, the block is still rebuilt wrongly.
 - A RaptorQ source block of more than 8192 symbols is now refused.
 
 ## 0.3.0
