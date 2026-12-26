@@ -1,4 +1,4 @@
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { createRouteMabrSession, type RouteGateway } from './route.ts';
 
@@ -444,5 +444,83 @@ test('supports multi-block geometry and a partial final object', async () => {
   assert.deepEqual([...fec.decoders[0].oti], [0, 0, 0, 0, 4, 0, 0, 4, 1, 0, 1, 1]);
   // The short final block is still MaxSbLen symbols long to the decoder.
   assert.deepEqual([...fec.decoders[1].oti], [0, 0, 0, 0, 4, 0, 0, 4, 1, 0, 1, 1]);
+  await session.stop();
+});
+
+// Needs two different symbols and returns their bytes, so mixed objects show up in the result.
+class TwoSymbolDecoder {
+  readonly symbols: number[][] = [];
+  static with_params(): TwoSymbolDecoder { return new TwoSymbolDecoder(); }
+  add_packet(value: Uint8Array): boolean { this.symbols.push([...value.subarray(4)]); return this.is_complete(); }
+  is_complete(): boolean { return this.symbols.length >= 2; }
+  get_result(): Uint8Array { return Uint8Array.from(this.symbols.flat()); }
+  free(): void {}
+}
+
+function collectorFixture(t: TestContext) {
+  let now = 0;
+  t.mock.method(performance, 'now', () => now);
+  const route = routeFixture();
+  const gateway = gatewayFixture();
+  const recovered: number[][] = [];
+  const session = createRouteMabrSession({
+    gateway: gateway.gateway,
+    wasm: { exports: route.exports },
+    group: '239.21.4.1',
+    port: 5004,
+    raptorq: { wasm: { RaptorQDecoder: TwoSymbolDecoder as never }, onRecovered: (object) => recovered.push([...object.data]) },
+  });
+  const symbol = (at: number, esi: number, fill: number, transferLength = 8) => {
+    now = at;
+    route.setPackets([packet({ esi, symbol: new Uint8Array(4).fill(fill), transferLength, maxSbLen: 2, maxNumEs: 4 })]);
+    gateway.deliver();
+  };
+  return { route, session, recovered, symbol };
+}
+
+for (const completedByRouteWasm of [true, false]) {
+  const old = completedByRouteWasm ? 'completed by route.wasm' : 'never completed';
+  test(`a reused TOI starts a new object (old one ${old})`, async (t) => {
+    const { route, session, recovered, symbol } = collectorFixture(t);
+    await session.start();
+    symbol(0, 0, 1);
+    if (completedByRouteWasm) {
+      // route.wasm finishes the old object from source packets; the collector is not told.
+      let pending = 1;
+      Object.assign(route.exports, {
+        route_get_completed_count: () => pending,
+        route_pop_completed_advance: () => { pending = 0; },
+        route_pop_completed_len: () => 0,
+        route_pop_completed_data: () => 0,
+        route_pop_completed_tsi: () => 7n,
+        route_pop_completed_toi: () => 42n,
+        route_pop_completed_codepoint: () => 8,
+      });
+    }
+    // The new object loses source symbol 0: source symbol 1 and one repair symbol arrive.
+    symbol(60_000, 1, 2);
+    symbol(60_000, 2, 3);
+    assert.deepEqual(recovered, [[2, 2, 2, 2, 3, 3, 3, 3]]);
+    await session.stop();
+  });
+}
+
+test('a stale object with other geometry does not block the new one', async (t) => {
+  const { session, recovered, symbol } = collectorFixture(t);
+  await session.start();
+  symbol(0, 0, 1, 7);
+  symbol(60_000, 1, 2);
+  symbol(60_000, 2, 3);
+  assert.deepEqual(recovered, [[2, 2, 2, 2, 3, 3, 3, 3]]);
+  await session.stop();
+});
+
+test('keeps an object while its symbols keep arriving', async (t) => {
+  const { session, recovered, symbol } = collectorFixture(t);
+  await session.start();
+  symbol(0, 0, 1);
+  symbol(4_000, 0, 1); // a duplicate still shows the object is current
+  symbol(8_000, 1, 2);
+  assert.deepEqual(recovered, [[1, 1, 1, 1, 2, 2, 2, 2]]);
   await session.stop();
 });
