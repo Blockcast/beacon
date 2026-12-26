@@ -760,7 +760,8 @@ export class RouteRaptorQCollector {
       // encodes the MaxSbLen codeword. Live repair starts at MaxSbLen, so an ESI in between
       // proves the former.
       // shortcut: until such an ESI arrives a finite block is read as live, and can be rebuilt
-      // wrongly; closing that needs the numbering signalled to the collector.
+      // wrongly. A repair ask past the object's end also puts such an ESI on a live block, and
+      // shifts its later live repair. Closing either needs the numbering signalled or fixed by the sender.
       let symbols: RouteRaptorQBlock['received'] = [packet];
       if (!block.repairShift && packet.esi >= block.sourceSymbols && packet.esi < object.maxSbLen) {
         block.repairShift = object.maxSbLen - block.sourceSymbols;
@@ -777,6 +778,8 @@ export class RouteRaptorQCollector {
       let complete = false;
       for (const { esi, symbol } of symbols) {
         const position = esi < block.sourceSymbols ? esi : esi + block.repairShift;
+        // The FEC payload ID holds 24 bits; a larger position would wrap onto a source symbol.
+        if (position > MAX_RFC6330_ESI) continue;
         complete = block.decoder!.add_packet(makeEncodingPacket({ esi: position, symbol })) || block.decoder!.is_complete();
         if (complete) break;
       }

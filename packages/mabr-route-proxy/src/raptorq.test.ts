@@ -382,6 +382,34 @@ test('re-reads a short block once a repair ESI below MaxSbLen shows it is finite
   await session.stop();
 });
 
+test('drops a shifted repair ESI that would wrap onto a source symbol', async () => {
+  const route = routeFixture();
+  const gateway = gatewayFixture();
+  const data = Uint8Array.from({ length: (K - 1) * T }, (_, index) => index % 251);
+  const symbol = (esi: number, bytes: Uint8Array) => packet({
+    esi, symbol: bytes, transferLength: data.length, symbolSize: T, maxSbLen: K, maxNumEs: 0,
+  });
+  const parity = new Uint8Array(T).fill(K);
+  data.forEach((byte, i) => { parity[i % T] ^= byte; });
+  route.setPackets([
+    symbol(0xffffff, new Uint8Array(T).fill(0xee)),
+    symbol(K - 1, parity),
+    ...Array.from({ length: K - 2 }, (_, i) => symbol(i + 1, data.subarray((i + 1) * T, (i + 2) * T))),
+  ]);
+  const recovered: Uint8Array[] = [];
+  const session = createRouteMabrSession({
+    gateway: gateway.gateway,
+    wasm: { exports: route.exports },
+    group: '239.21.4.1',
+    port: 5004,
+    raptorq: { wasm: { RaptorQDecoder: ParityDecoder }, onRecovered: (object) => recovered.push(object.data) },
+  });
+  await session.start();
+  gateway.deliver();
+  assert.deepEqual(recovered, [data]);
+  await session.stop();
+});
+
 for (const [name, maxSbLen, symbols] of [
   ['refuses a source block too large to pad', 8193, [new Uint8Array(T)]],
   ['does not pad a truncated last symbol', 2, [new Uint8Array(T), new Uint8Array(3)]],
