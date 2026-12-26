@@ -369,6 +369,37 @@ for (const [name, maxSbLen, symbols] of [
   });
 }
 
+// `declared` below T is the stale FDT size; the wire symbols are still T bytes.
+for (const [name, declared, sizes] of [
+  ['a truncated symbol does not discard collected symbols', T, [T, 3, T]],
+  ['a truncated first symbol does not block later good ones', T, [4, T, T]],
+  ['a truncated symbol under a stale FDT size does not discard collected symbols', 1, [T, 3, T]],
+] as const) {
+  test(name, async () => {
+    const route = routeFixture();
+    const gateway = gatewayFixture();
+    const data = Uint8Array.from({ length: 2 * T }, (_, index) => index % 251);
+    let good = 0;
+    route.setPackets(sizes.map((size) => {
+      const esi = size === T ? good++ : good;
+      const symbol = size === T ? data.subarray(esi * T, (esi + 1) * T) : new Uint8Array(size);
+      return packet({ esi, symbol, transferLength: data.length, symbolSize: declared, maxSbLen: 2, symAlignParam: 4 });
+    }));
+    const recovered: Uint8Array[] = [];
+    const session = createRouteMabrSession({
+      gateway: gateway.gateway,
+      wasm: { exports: route.exports },
+      group: '239.21.4.1',
+      port: 5004,
+      raptorq: { wasm: { RaptorQDecoder: ParityDecoder }, onRecovered: (object) => recovered.push(object.data) },
+    });
+    await session.start();
+    gateway.deliver();
+    assert.deepEqual(recovered, [data]);
+    await session.stop();
+  });
+}
+
 test('frees the decoder when feeding the padding throws', async () => {
   let freed = 0;
   class ThrowingDecoder {

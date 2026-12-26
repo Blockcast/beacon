@@ -700,19 +700,22 @@ export class RouteRaptorQCollector {
         symbol.set(packet.symbol);
         packet = { ...packet, symbol };
       }
-      // The symbol bytes are the authoritative wire size. Older route.wasm
+      // No other symbol may be short: it was truncated, and must not set the symbol size.
+      if (packet.symbol.length < packet.symbolSize) return;
+      // A longer symbol is the authoritative wire size. Older route.wasm
       // objects can retain the source FDT's ESLen while exposing a repair
       // symbol with its RaptorQ FTI size.
       if (packet.symbolSize !== packet.symbol.length) {
         packet = { ...packet, symbolSize: packet.symbol.length };
       }
-      key = objectKey(packet);
-      let object = this.#objects.get(key);
+      // Before `key` is set: one packet with bad geometry must not reset the object.
       const geometry = raptorqGeometry(packet, {
         maxObjectBytes: this.#maxObjectBytes,
         maxBlocksPerObject: this.#maxBlocksPerObject,
         maxSymbolsPerObject: this.#maxSymbolsPerObject,
       });
+      key = objectKey(packet);
+      let object = this.#objects.get(key);
       if (packet.sbn >= geometry.expectedBlocks || (geometry.maxNumEs > 0 && packet.esi >= geometry.maxNumEs)) return;
       if (object) {
         if (!sameGeometry(object, geometry)) return;
