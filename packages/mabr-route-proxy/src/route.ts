@@ -571,8 +571,14 @@ function makeBlockDecoder(module: RouteRaptorQWasmModule, object: RouteRaptorQOb
   );
   // The padding is never sent, so the decoder starts with it.
   const zeros = new Uint8Array(object.symbolSize);
-  for (let esi = Math.ceil(blockByteLength(object, sbn) / object.symbolSize); esi < object.maxSbLen; esi++) {
-    decoder.add_packet(makeEncodingPacket({ esi, symbol: zeros }));
+  try {
+    for (let esi = Math.ceil(blockByteLength(object, sbn) / object.symbolSize); esi < object.maxSbLen; esi++) {
+      decoder.add_packet(makeEncodingPacket({ esi, symbol: zeros }));
+    }
+  } catch (error) {
+    // Not in object.blocks yet, so reset() cannot free it.
+    decoder.free();
+    throw error;
   }
   return decoder;
 }

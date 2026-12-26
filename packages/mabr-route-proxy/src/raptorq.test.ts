@@ -369,6 +369,31 @@ for (const [name, maxSbLen, symbols] of [
   });
 }
 
+test('frees the decoder when feeding the padding throws', async () => {
+  let freed = 0;
+  class ThrowingDecoder {
+    static with_params(): ThrowingDecoder { return new ThrowingDecoder(); }
+    add_packet(): boolean { throw new Error('boom'); }
+    is_complete(): boolean { return false; }
+    get_result(): Uint8Array { return new Uint8Array(); }
+    free(): void { freed += 1; }
+  }
+  const route = routeFixture();
+  const gateway = gatewayFixture();
+  route.setPackets([packet({ symbol: new Uint8Array(T), transferLength: T, symbolSize: T, maxSbLen: 2 })]);
+  const session = createRouteMabrSession({
+    gateway: gateway.gateway,
+    wasm: { exports: route.exports },
+    group: '239.21.4.1',
+    port: 5004,
+    raptorq: { wasm: { RaptorQDecoder: ThrowingDecoder } },
+  });
+  await session.start();
+  gateway.deliver();
+  assert.equal(freed, 1);
+  await session.stop();
+});
+
 test('accepts the widened ROUTE source block number', async () => {
   const route = routeFixture();
   const gateway = gatewayFixture();
