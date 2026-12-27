@@ -62,8 +62,6 @@ export interface RouteWasmExports {
   route_pop_raptorq_codepoint?(): number;
   route_pop_raptorq_has_block_crc?(): number;
   route_pop_raptorq_block_crc?(): number | bigint;
-  route_pop_raptorq_has_block_crc?(): number;
-  route_pop_raptorq_block_crc?(): number | bigint;
   route_pop_raptorq_dstip?(): number | bigint;
   route_pop_raptorq_dstip_len?(): number;
   route_pop_raptorq_srcip?(): number | bigint;
