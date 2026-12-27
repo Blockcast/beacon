@@ -374,16 +374,23 @@ for (const [name, declared, sizes] of [
   ['a truncated symbol does not discard collected symbols', T, [T, 3, T]],
   ['a truncated first symbol does not block later good ones', T, [4, T, T]],
   ['a truncated symbol under a stale FDT size does not discard collected symbols', 1, [T, 3, T]],
+  ['a short first symbol under a stale FDT size does not block later good ones', 1, [4, T, T]],
+  ['an oversized first symbol does not block later good ones', T, [12, T, T]],
+  ['two agreeing symbols settle the size against a larger one', T, [T, T, 12, T]],
+  ['a symbol large enough to be the whole object does not replace a held one', T, [T, 2 * T, T]],
+  ['an oversized second symbol does not evict a good held one', T, [T, 12, T]],
+  ['a truncated second symbol under a stale FDT size does not evict a good held one', 4, [T, 4, T]],
 ] as const) {
   test(name, async () => {
     const route = routeFixture();
     const gateway = gatewayFixture();
-    const data = Uint8Array.from({ length: 2 * T }, (_, index) => index % 251);
+    const k = sizes.filter((size) => size === T).length;
+    const data = Uint8Array.from({ length: k * T }, (_, index) => index % 251);
     let good = 0;
     route.setPackets(sizes.map((size) => {
-      const esi = size === T ? good++ : good;
+      const esi = size === T ? good++ : 0;
       const symbol = size === T ? data.subarray(esi * T, (esi + 1) * T) : new Uint8Array(size);
-      return packet({ esi, symbol, transferLength: data.length, symbolSize: declared, maxSbLen: 2, symAlignParam: 4 });
+      return packet({ esi, symbol, transferLength: data.length, symbolSize: declared, maxSbLen: k, maxNumEs: k, symAlignParam: 4 });
     }));
     const recovered: Uint8Array[] = [];
     const session = createRouteMabrSession({
@@ -397,6 +404,34 @@ for (const [name, declared, sizes] of [
     gateway.deliver();
     assert.deepEqual(recovered, [data]);
     await session.stop();
+  });
+}
+
+for (const sizes of [[T, 12], [T, 12, T], [T, 12, 2 * T]]) {
+  test(`frees every decoder, set-aside ones too, after sizes ${sizes}`, async () => {
+    let live = 0;
+    class CountingDecoder extends ParityDecoder {
+      static with_params(...args: Parameters<typeof ParityDecoder.with_params>): ParityDecoder {
+        live += 1;
+        const decoder = ParityDecoder.with_params(...args);
+        decoder.free = () => { live -= 1; };
+        return decoder;
+      }
+    }
+    const route = routeFixture();
+    const gateway = gatewayFixture();
+    route.setPackets(sizes.map((size, esi) => packet({ esi, symbol: new Uint8Array(size), transferLength: 3 * T, symbolSize: T, maxSbLen: 3, maxNumEs: 3, symAlignParam: 4 })));
+    const session = createRouteMabrSession({
+      gateway: gateway.gateway,
+      wasm: { exports: route.exports },
+      group: '239.21.4.1',
+      port: 5004,
+      raptorq: { wasm: { RaptorQDecoder: CountingDecoder } },
+    });
+    await session.start();
+    gateway.deliver();
+    await session.stop();
+    assert.equal(live, 0);
   });
 }
 
