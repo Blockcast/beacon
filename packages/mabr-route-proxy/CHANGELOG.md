@@ -10,8 +10,8 @@
 - Finite and file-mode repair of a short block is now decoded too (BLO-67325).
   It is recognised by a repair symbol numbered below the block length, or by
   the block CRC that repair symbols carry. A short block whose decode matches
-  neither numbering is not delivered. Without the CRC (an older `route.wasm` or
-  sender), a finite block with no such symbol is still rebuilt wrongly.
+  neither numbering is not delivered. Without the CRC (for example an older
+  `route.wasm`), a finite block with no such symbol is still rebuilt wrongly.
 - A RaptorQ source block of more than 8192 symbols is now refused.
 
 ## 0.3.0

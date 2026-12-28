@@ -133,7 +133,7 @@ export interface RouteRaptorQPacket {
   sourceIP: string;
   contentType: string;
   contentLocation: string;
-  /** IEEE CRC-32 of the source block, on a repair symbol whose sender attaches one. */
+  /** IEEE CRC-32 of the source block, on a repair symbol that carries one. */
   blockCrc?: number;
 }
 
@@ -796,7 +796,7 @@ export class RouteRaptorQCollector {
       // Finite and file-mode repair of a short block is numbered from its own symbol count, but
       // encodes the MaxSbLen codeword. Live repair starts at MaxSbLen, so an ESI in between
       // suggests the former. The block CRC on repair symbols settles it.
-      // shortcut: a sender or route.wasm without the CRC leaves only the ESI rule, which misreads a
+      // shortcut: without the CRC on repair symbols only the ESI rule is left, which misreads a
       // finite block until such an ESI arrives.
       const short = block.sourceSymbols < object.maxSbLen;
       const otherShift = object.maxSbLen - block.sourceSymbols;
