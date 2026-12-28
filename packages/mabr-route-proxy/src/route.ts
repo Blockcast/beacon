@@ -710,7 +710,8 @@ export class RouteRaptorQCollector {
       }
       // No other symbol may be short: it was truncated, and must not set the symbol size.
       if (packet.symbol.length < packet.symbolSize) return;
-      const matchesDeclaredSize = packet.symbol.length === packet.symbolSize;
+      const declaredSize = packet.symbolSize;
+      const matchesDeclaredSize = packet.symbol.length === declaredSize;
       // A longer symbol is the authoritative wire size. Older route.wasm
       // objects can retain the source FDT's ESLen while exposing a repair
       // symbol with its RaptorQ FTI size.
@@ -727,20 +728,26 @@ export class RouteRaptorQCollector {
       let object = this.#objects.get(key);
       if (packet.sbn >= geometry.expectedBlocks || (geometry.maxNumEs > 0 && packet.esi >= geometry.maxNumEs)) return;
       // One symbol does not settle the size: a larger one, or one of the declared size, takes over,
-      // and the object set aside comes back if the next symbol agrees with it instead.
+      // and the object set aside comes back if the next symbol agrees with it instead. A repeat
+      // of a symbol it already holds is not a next one.
+      const packetKey = `${packet.sbn}:${packet.esi}`;
       // shortcut: two bad symbols of one size still settle it; needs a trustworthy size from the parser.
       let displaced: RouteRaptorQObject | undefined;
       if (object?.seen.size === 1 && geometry.symbolSize !== object.symbolSize) {
         if (object.displaced && sameGeometry(object.displaced, geometry)) {
+          if (object.displaced.seen.has(packetKey)) return;
           freeDecoders(object);
           object = object.displaced;
           this.#objects.set(key, object);
         } else if ((geometry.symbolSize > object.symbolSize || matchesDeclaredSize) &&
             // Never one that would complete the object by itself: nothing checks the bytes.
             geometry.symbolSize < geometry.transferLength) {
-          if (object.displaced) freeDecoders(object.displaced);
+          // There is one slot: an older object of the declared size stays in it.
+          const older = object.displaced;
           object.displaced = undefined;
-          displaced = object;
+          displaced = older?.symbolSize === declaredSize ? older : object;
+          const dropped = displaced === object ? older : object;
+          if (dropped) freeDecoders(dropped);
           this.#objects.delete(key);
           object = undefined;
         }
@@ -749,16 +756,18 @@ export class RouteRaptorQCollector {
         if (!sameGeometry(object, geometry)) return;
       } else {
         while (this.#objects.size >= this.#maxObjects) this.evictOldest();
+        // A takeover of the same object keeps what only the set-aside symbol carried.
+        const previous = displaced?.transferLength === geometry.transferLength ? displaced : undefined;
         object = {
           ...geometry,
           key,
           tsi: packet.tsi,
           toi: packet.toi,
           dstIP: packet.dstIP,
-          sourceIP: packet.sourceIP,
+          sourceIP: packet.sourceIP || (previous?.sourceIP ?? ''),
           codepoint: packet.codepoint,
-          contentType: packet.contentType,
-          contentLocation: packet.contentLocation,
+          contentType: packet.contentType || (previous?.contentType ?? ''),
+          contentLocation: packet.contentLocation || (previous?.contentLocation ?? ''),
           blocks: new Map(),
           seen: new Set(),
           displaced,
@@ -769,7 +778,6 @@ export class RouteRaptorQCollector {
       if (!object.contentType && packet.contentType) object.contentType = packet.contentType;
       if (!object.sourceIP && packet.sourceIP) object.sourceIP = packet.sourceIP;
       object.codepoint = packet.codepoint;
-      const packetKey = `${packet.sbn}:${packet.esi}`;
       if (object.seen.has(packetKey)) return;
       if (object.seen.size >= this.#maxSymbolsPerObject) {
         this.reset(key);

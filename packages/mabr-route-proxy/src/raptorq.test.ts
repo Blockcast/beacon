@@ -380,6 +380,8 @@ for (const [name, declared, sizes] of [
   ['a symbol large enough to be the whole object does not replace a held one', T, [T, 2 * T, T]],
   ['an oversized second symbol does not evict a good held one', T, [T, 12, T]],
   ['a truncated second symbol under a stale FDT size does not evict a good held one', 4, [T, 4, T]],
+  ['a repeat of the set-aside symbol does not bring it back', T, [12, T, 12, T]],
+  ['two different wrong sizes do not discard a good held symbol', T, [T, 12, 16, T, T]],
 ] as const) {
   test(name, async () => {
     const route = routeFixture();
@@ -434,6 +436,30 @@ for (const sizes of [[T, 12], [T, 12, T], [T, 12, 2 * T]]) {
     assert.equal(live, 0);
   });
 }
+
+test('a takeover keeps the location that only the set-aside symbol carried', async () => {
+  const route = routeFixture();
+  const gateway = gatewayFixture();
+  const data = Uint8Array.from({ length: 2 * T }, (_, index) => index);
+  const base = { transferLength: data.length, symbolSize: T, maxSbLen: 2, symAlignParam: 4 };
+  route.setPackets([
+    packet({ ...base, symbol: new Uint8Array(12) }),
+    packet({ ...base, symbol: data.subarray(0, T), contentLocation: '' }),
+    packet({ ...base, esi: 1, symbol: data.subarray(T), contentLocation: '' }),
+  ]);
+  const recovered: Uint8Array[] = [];
+  const session = createRouteMabrSession({
+    gateway: gateway.gateway,
+    wasm: { exports: route.exports },
+    group: '239.21.4.1',
+    port: 5004,
+    raptorq: { wasm: { RaptorQDecoder: ParityDecoder }, onRecovered: (object) => recovered.push(object.data) },
+  });
+  await session.start();
+  gateway.deliver();
+  assert.deepEqual(recovered, [data]);
+  await session.stop();
+});
 
 test('frees the decoder when feeding the padding throws', async () => {
   let freed = 0;
