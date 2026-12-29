@@ -464,6 +464,7 @@ interface RouteRaptorQObject extends RouteRaptorQGeometry {
   contentLocation: string;
   blocks: Map<number, RouteRaptorQBlock>;
   seen: Set<string>;
+  lastSymbolAt: number;
 }
 
 const MAX_RFC6330_TRANSFER_LENGTH = 0xffffffffff;
@@ -473,6 +474,8 @@ const DEFAULT_MAX_RAPTORQ_OBJECTS = 32;
 const DEFAULT_MAX_RAPTORQ_OBJECT_BYTES = 64 * 1024 * 1024;
 const DEFAULT_MAX_RAPTORQ_BLOCKS = 4096;
 const DEFAULT_MAX_RAPTORQ_SYMBOLS = 262144;
+// Longer than the gaps inside one object.
+const MAX_RAPTORQ_SYMBOL_GAP_MS = 5000;
 // Each block decoder is fed up to this many padding symbols synchronously, so it is
 // far below RFC 6330's 56403. A larger block is refused: clamping changes the codeword.
 const MAX_RAPTORQ_BLOCK_SYMBOLS = 8192;
@@ -559,9 +562,9 @@ function blockByteLength(object: RouteRaptorQObject, sbn: number): number {
 }
 
 function makeBlockDecoder(module: RouteRaptorQWasmModule, object: RouteRaptorQObject, sbn: number): RouteRaptorQDecoderHandle {
-  // Blockcast's sender encodes each block as its own RFC 6330 object of MaxSbLen
-  // symbols, zero-padding a short final block. Decode one SBN at a time and
-  // normalize its SBN to zero below.
+  // Each block is decoded as its own RFC 6330 object of MaxSbLen symbols, a short
+  // final block zero-padded. Decode one SBN at a time and normalize its SBN to
+  // zero below.
   const decoder = module.RaptorQDecoder.with_params(
     BigInt(object.blockLength),
     object.symbolSize,
@@ -692,7 +695,7 @@ export class RouteRaptorQCollector {
     try {
       if (packet.symbol.length === 0 || !Number.isSafeInteger(packet.sbn) || packet.sbn < 0 || packet.sbn > MAX_RFC6330_SBN ||
           packet.esi < 0 || packet.esi > MAX_RFC6330_ESI) return;
-      // The object's last source symbol can arrive short; the sender encodes it zero-padded.
+      // The object's last source symbol can arrive short; it is decoded zero-padded.
       if (packet.symbol.length < packet.symbolSize && packet.symbolSize <= 0xffff && packet.esi < packet.maxSbLen &&
           packet.sbn * packet.maxSbLen + packet.esi === Math.ceil(packet.transferLength / packet.symbolSize) - 1 &&
           packet.symbol.length === packet.transferLength - (packet.sbn * packet.maxSbLen + packet.esi) * packet.symbolSize) {
@@ -708,6 +711,12 @@ export class RouteRaptorQCollector {
       }
       key = objectKey(packet);
       let object = this.#objects.get(key);
+      const now = performance.now();
+      // Senders reuse TOIs: symbols this old belong to an earlier object and would corrupt the new one.
+      if (object && now - object.lastSymbolAt > MAX_RAPTORQ_SYMBOL_GAP_MS) {
+        this.reset(key);
+        object = undefined;
+      }
       const geometry = raptorqGeometry(packet, {
         maxObjectBytes: this.#maxObjectBytes,
         maxBlocksPerObject: this.#maxBlocksPerObject,
@@ -730,9 +739,11 @@ export class RouteRaptorQCollector {
           contentLocation: packet.contentLocation,
           blocks: new Map(),
           seen: new Set(),
+          lastSymbolAt: now,
         };
         this.#objects.set(key, object);
       }
+      object.lastSymbolAt = now;
       if (!object.contentLocation && packet.contentLocation) object.contentLocation = packet.contentLocation;
       if (!object.contentType && packet.contentType) object.contentType = packet.contentType;
       if (!object.sourceIP && packet.sourceIP) object.sourceIP = packet.sourceIP;
