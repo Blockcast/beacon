@@ -382,6 +382,8 @@ for (const [name, declared, sizes] of [
   ['a truncated second symbol under a stale FDT size does not evict a good held one', 4, [T, 4, T]],
   ['a repeat of the set-aside symbol does not bring it back', T, [12, T, 12, T]],
   ['two different wrong sizes do not discard a good held symbol', T, [T, 12, 16, T, T]],
+  ['a stale declared size does not let a bad object displace the good one', 4, [4, T, 12, T]],
+  ['a stale declared size: the good size survives a bad one and a second bad one', 4, [T, 12, 16, T]],
 ] as const) {
   test(name, async () => {
     const route = routeFixture();
@@ -409,7 +411,7 @@ for (const [name, declared, sizes] of [
   });
 }
 
-for (const sizes of [[T, 12], [T, 12, T], [T, 12, 2 * T]]) {
+for (const sizes of [[T, 12], [T, 12, T], [T, 12, 2 * T], [4, T, 12, 16]]) {
   test(`frees every decoder, set-aside ones too, after sizes ${sizes}`, async () => {
     let live = 0;
     class CountingDecoder extends ParityDecoder {

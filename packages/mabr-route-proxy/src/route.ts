@@ -464,8 +464,16 @@ interface RouteRaptorQObject extends RouteRaptorQGeometry {
   contentLocation: string;
   blocks: Map<number, RouteRaptorQBlock>;
   seen: Set<string>;
-  // The one-symbol object this one took over from.
-  displaced?: RouteRaptorQObject;
+  // One-symbol objects this one took over from: the one of the declared size, and the latest.
+  aside: RouteRaptorQObject[];
+}
+
+type RouteRaptorQMeta = Pick<RouteRaptorQObject, 'sourceIP' | 'contentType' | 'contentLocation'>;
+
+function fillMeta(target: RouteRaptorQMeta, source: RouteRaptorQMeta): void {
+  target.sourceIP ||= source.sourceIP;
+  target.contentType ||= source.contentType;
+  target.contentLocation ||= source.contentLocation;
 }
 
 const MAX_RFC6330_TRANSFER_LENGTH = 0xffffffffff;
@@ -728,26 +736,32 @@ export class RouteRaptorQCollector {
       let object = this.#objects.get(key);
       if (packet.sbn >= geometry.expectedBlocks || (geometry.maxNumEs > 0 && packet.esi >= geometry.maxNumEs)) return;
       // One symbol does not settle the size: a larger one, or one of the declared size, takes over,
-      // and the object set aside comes back if the next symbol agrees with it instead. A repeat
+      // and an object set aside comes back if the next symbol agrees with it instead. A repeat
       // of a symbol it already holds is not a next one.
       const packetKey = `${packet.sbn}:${packet.esi}`;
       // shortcut: two bad symbols of one size still settle it; needs a trustworthy size from the parser.
-      let displaced: RouteRaptorQObject | undefined;
+      let aside: RouteRaptorQObject[] = [];
       if (object?.seen.size === 1 && geometry.symbolSize !== object.symbolSize) {
-        if (object.displaced && sameGeometry(object.displaced, geometry)) {
-          if (object.displaced.seen.has(packetKey)) return;
+        const back = object.aside.find((o) => sameGeometry(o, geometry));
+        if (back) {
+          fillMeta(back, packet);
+          if (back.seen.has(packetKey)) return;
+          fillMeta(back, object);
           freeDecoders(object);
-          object = object.displaced;
+          back.aside = object.aside.filter((o) => o !== back);
+          object = back;
           this.#objects.set(key, object);
         } else if ((geometry.symbolSize > object.symbolSize || matchesDeclaredSize) &&
             // Never one that would complete the object by itself: nothing checks the bytes.
             geometry.symbolSize < geometry.transferLength) {
-          // There is one slot: an older object of the declared size stays in it.
-          const older = object.displaced;
-          object.displaced = undefined;
-          displaced = older?.symbolSize === declaredSize ? older : object;
-          const dropped = displaced === object ? older : object;
-          if (dropped) freeDecoders(dropped);
+          // Two slots: the object of the declared size stays, and so does the one just displaced.
+          const pool = [...object.aside, object];
+          const pinned = pool.find((o) => o.symbolSize === declaredSize);
+          aside = pinned && pinned !== object ? [pinned, object] : [object];
+          for (const o of pool) {
+            if (aside.includes(o)) o.aside = [];
+            else freeDecoders(o);
+          }
           this.#objects.delete(key);
           object = undefined;
         }
@@ -756,21 +770,22 @@ export class RouteRaptorQCollector {
         if (!sameGeometry(object, geometry)) return;
       } else {
         while (this.#objects.size >= this.#maxObjects) this.evictOldest();
-        // A takeover of the same object keeps what only the set-aside symbol carried.
-        const previous = displaced?.transferLength === geometry.transferLength ? displaced : undefined;
+        // A takeover of the same object keeps what only a set-aside symbol carried.
+        const inherited: RouteRaptorQMeta = { sourceIP: packet.sourceIP, contentType: packet.contentType, contentLocation: packet.contentLocation };
+        for (const o of aside) if (o.transferLength === geometry.transferLength) fillMeta(inherited, o);
         object = {
           ...geometry,
           key,
           tsi: packet.tsi,
           toi: packet.toi,
           dstIP: packet.dstIP,
-          sourceIP: packet.sourceIP || (previous?.sourceIP ?? ''),
+          sourceIP: inherited.sourceIP,
           codepoint: packet.codepoint,
-          contentType: packet.contentType || (previous?.contentType ?? ''),
-          contentLocation: packet.contentLocation || (previous?.contentLocation ?? ''),
+          contentType: inherited.contentType,
+          contentLocation: inherited.contentLocation,
           blocks: new Map(),
           seen: new Set(),
-          displaced,
+          aside,
         };
         this.#objects.set(key, object);
       }
@@ -833,7 +848,7 @@ export class RouteRaptorQCollector {
     if (!object) return;
     this.#objects.delete(key);
     freeDecoders(object);
-    if (object.displaced) freeDecoders(object.displaced);
+    for (const o of object.aside) freeDecoders(o);
   }
 
   evictOldest(): void {
