@@ -235,17 +235,19 @@ fit beside the other is not recovered.
 The browser E2E test uses the checked-out ATSC 3 parser, the real
 `fec-raptorq` WASM module, and Shaka's test CMAF assets. It drops one source
 symbol from an HLS segment, verifies exact recovery, then plays DASH and HLS
-through the cache for both native DIMT and AMT subscription configurations:
+through the cache. Both browsers use the same simulated native, AMT and tuner
+ingress and the same unmodified Shaka and hls.js playback checks.
 
 ```sh
-npm run test:e2e
+npm run test:e2e  # Chromium by default
+ROUTE_E2E_BROWSER=firefox npm run test:e2e
 ```
 
 Set `PMG_ROOT`, `ROUTE_WASM`, `ROUTE_WASM_EXEC`, `RAPTORQ_JS`, `RAPTORQ_WASM`,
 `SHAKA_JS`, `MEDIA_ROOT`, `PLAYWRIGHT`, or `CHROME_PATH` when those artifacts
-live outside the adjacent `pim-multicast-gateway` checkout. `CHROME_PATH` is
-useful when the installed browser is available but Playwright's pinned revision
-is not.
+live outside the adjacent `pim-multicast-gateway` checkout. `CHROME_PATH` applies
+only to Chromium. Install Firefox with `pnpm exec playwright install firefox`
+in the gateway checkout.
 
 ## Transparent interception for unmodified players
 

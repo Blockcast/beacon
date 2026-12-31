@@ -35,7 +35,8 @@ const shakaPath = process.env.SHAKA_JS || join(pimRoot, 'shaka-player/dist/shaka
 const productionShakaPath = process.env.SHAKA_PRODUCTION_JS || join(pimRoot, 'shaka-player/dist/shaka-player.experimental.js');
 const assetsRoot = process.env.MEDIA_ROOT || join(pimRoot, 'shaka-player/test/test/assets');
 const playwrightPath = process.env.PLAYWRIGHT || join(pimRoot, 'node_modules/playwright/index.mjs');
-const chromePath = process.env.CHROME_PATH;
+const browserName = process.env.ROUTE_E2E_BROWSER ?? 'chromium';
+assert.ok(['chromium', 'firefox'].includes(browserName), 'ROUTE_E2E_BROWSER must be chromium or firefox');
 // Unmodified players from npm (pinned devDependencies), loaded as published
 // bundles: no Blockcast fork, no patch, no adapter hook in the player.
 const npmPlayers = {
@@ -516,14 +517,18 @@ const server = http.createServer((request, response) => {
   }
 });
 
-const { chromium } = await import(pathToFileURL(playwrightPath).href);
+const playwright = await import(pathToFileURL(playwrightPath).href);
+// The gateway CI launcher selects the requested engine behind one chromium export.
+const launcher = playwright[browserName] ?? playwright.chromium;
 await new Promise((resolveServer) => server.listen(0, '127.0.0.1', resolveServer));
 const port = server.address().port;
-const browser = await chromium.launch({
+const browser = await launcher.launch({
   headless: true,
-  ...(chromePath ? { executablePath: chromePath } : {}),
+  ...(browserName === 'chromium' && process.env.CHROME_PATH ? { executablePath: process.env.CHROME_PATH } : {}),
 });
 try {
+  assert.equal(browser.browserType().name(), browserName, 'Playwright launched the wrong browser');
+  console.log(`ROUTE browser: ${browser.browserType().name()} ${browser.version()}`);
   const openPage = async (query) => {
     const pageHandle = await browser.newPage();
     const errors = [];
