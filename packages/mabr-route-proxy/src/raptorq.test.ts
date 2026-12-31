@@ -1,5 +1,6 @@
 import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
+import { crc32 } from 'node:zlib';
 import { createRouteMabrSession, type RouteGateway } from './route.ts';
 
 interface SymbolPacket {
@@ -17,11 +18,12 @@ interface SymbolPacket {
   symAlignParam: number;
   contentType: string;
   contentLocation: string;
+  blockCrc?: number | null;
 }
 
 const recoveredBytes = Uint8Array.of(1, 2, 3, 4);
 
-function routeFixture() {
+function routeFixture(exportsBlockCrc = false) {
   const memory = new WebAssembly.Memory({ initial: 1 });
   const queue: SymbolPacket[] = [];
   let index = 0;
@@ -55,6 +57,11 @@ function routeFixture() {
     route_pop_raptorq_num_sub_blks: () => current()?.numSubBlks ?? 0,
     route_pop_raptorq_sym_align_param: () => current()?.symAlignParam ?? 0,
     route_pop_raptorq_codepoint: () => 8,
+    ...(exportsBlockCrc && {
+      route_pop_raptorq_has_block_crc: () => (current()?.blockCrc == null ? 0 : 1),
+      // WebAssembly returns an i32, so a CRC can read as negative.
+      route_pop_raptorq_block_crc: () => (current()?.blockCrc ?? 0) | 0,
+    }),
     route_pop_raptorq_type: () => put(3072, current()?.contentType ?? ''),
     route_pop_raptorq_type_len: () => encoder.encode(current()?.contentType ?? '').length,
     route_pop_raptorq_location: () => put(3200, current()?.contentLocation ?? ''),
@@ -344,6 +351,123 @@ for (const [name, length] of [['a one-block object', 2 * T + 3], ['a short last 
     });
   }
 }
+
+// Like RaptorQ: any repair symbol rebuilds a lost source symbol, a repeated position is ignored,
+// and a repair symbol read at the wrong position rebuilds wrong bytes.
+class PositionParityDecoder extends ParityDecoder {
+  static built = 0;
+  static open = 0;
+  static with_params(length: bigint, symbolSize: number): PositionParityDecoder {
+    PositionParityDecoder.built += 1;
+    PositionParityDecoder.open += 1;
+    return new PositionParityDecoder(Math.ceil(Number(length) / symbolSize));
+  }
+  add_packet(value: Uint8Array): boolean {
+    const position = (value[1] << 16) | (value[2] << 8) | value[3];
+    const index = Math.max(position - this.k, 0);
+    const slot = position - index;
+    if (!this.symbols.has(slot)) this.symbols.set(slot, value.slice(4).map((byte) => byte ^ index));
+    return this.is_complete();
+  }
+  free(): void { PositionParityDecoder.open -= 1; }
+}
+
+function shortBlock(sourceSymbols: number) {
+  const data = Uint8Array.from({ length: (sourceSymbols - 1) * T + 3 }, (_, index) => index % 251);
+  const symbol = (esi: number, bytes: Uint8Array, blockCrc: number | null = null) => packet({
+    esi, symbol: bytes, blockCrc, transferLength: data.length, symbolSize: T, maxSbLen: K, maxNumEs: 0,
+  });
+  const parity = new Uint8Array(T).fill(K);
+  data.forEach((byte, i) => { parity[i % T] ^= byte; });
+  return {
+    data,
+    symbol,
+    sources: Array.from({ length: sourceSymbols }, (_, esi) => symbol(esi, data.subarray(esi * T, (esi + 1) * T))),
+    repair: (first: number, index: number, blockCrc: number | null = crc32(data)) =>
+      symbol(first + index, parity.map((byte) => byte ^ index), blockCrc),
+  };
+}
+
+async function recover(packets: SymbolPacket[], exportsBlockCrc = true): Promise<Uint8Array[]> {
+  const route = routeFixture(exportsBlockCrc);
+  const gateway = gatewayFixture();
+  route.setPackets(packets);
+  const recovered: Uint8Array[] = [];
+  const session = createRouteMabrSession({
+    gateway: gateway.gateway,
+    wasm: { exports: route.exports },
+    group: '239.21.4.1',
+    port: 5004,
+    raptorq: { wasm: { RaptorQDecoder: PositionParityDecoder }, onRecovered: (object) => recovered.push(object.data) },
+  });
+  await session.start();
+  gateway.deliver();
+  await session.stop();
+  assert.equal(PositionParityDecoder.open, 0, 'every decoder is freed');
+  return recovered;
+}
+
+for (const count of [20, K - 1]) {
+  const { data, sources, repair } = shortBlock(count);
+  for (const [numbering, first] of [['MaxSbLen', K], ['its symbol count', count]] as const) {
+    for (const lose of [true, false]) {
+      for (const reversed of [true, false]) {
+        test(`the block CRC settles repair of a ${count}-symbol block numbered from ${numbering}, ` +
+            `${lose ? 'one source symbol lost' : 'no loss'}, ${reversed ? 'reversed' : 'in order'}`, async () => {
+          const packets = [...sources.filter(({ esi }) => !lose || esi !== 1), repair(first, 0), repair(first, 1)];
+          assert.deepEqual(await recover(reversed ? packets.reverse() : packets), [data]);
+        });
+      }
+    }
+  }
+}
+
+const short = shortBlock(20);
+const [firstSource, lostSource, ...otherSources] = short.sources;
+const lossy = [firstSource, ...otherSources];
+
+test('repair numbered from MaxSbLen needs no second decoder', async () => {
+  const built = PositionParityDecoder.built;
+  assert.deepEqual(await recover([short.repair(K, 0), ...lossy]), [short.data]);
+  assert.equal(PositionParityDecoder.built - built, 1);
+});
+
+for (const [name, exportsBlockCrc, blockCrc] of [
+  ['without the CRC exports', false, null],
+  ['without a CRC on the symbols', true, null],
+  ['with a CRC', true, crc32(short.data)],
+] as const) {
+  test(`a stray repair ESI below MaxSbLen does not shift later repair, ${name}`, async () => {
+    const stray = short.symbol(20, new Uint8Array(T).fill(0xee), blockCrc);
+    assert.deepEqual(await recover([...lossy, stray, short.repair(K, 0, blockCrc)], exportsBlockCrc), [short.data]);
+    assert.deepEqual(await recover([stray, ...lossy, short.repair(K, 0, blockCrc)], exportsBlockCrc), [short.data]);
+  });
+}
+
+test('repair numbered below MaxSbLen is not used until a symbol carries the block CRC', async () => {
+  const withoutCrc = [...lossy, short.repair(20, 0, null), short.repair(20, 1, null)];
+  assert.deepEqual(await recover(withoutCrc), []);
+  assert.deepEqual(await recover([...withoutCrc, short.repair(20, 2)]), [short.data]);
+});
+
+test('delivers nothing when neither numbering fits the block CRC, until the source symbols complete it', async () => {
+  const mismatched = [...lossy, short.repair(K, 0, 0x12345678), short.repair(K, 1, 0x12345678)];
+  assert.deepEqual(await recover(mismatched), []);
+  assert.deepEqual(await recover([...mismatched, lostSource]), [short.data]);
+});
+
+test('builds the other decoders once, not for every later symbol', async () => {
+  const built = PositionParityDecoder.built;
+  await recover([...lossy, ...[0, 1, 2, 3, 4].map((i) => short.repair(K, i, 0x12345678))]);
+  assert.equal(PositionParityDecoder.built - built, 3);
+});
+
+test('drops a shifted repair ESI that would wrap onto a source symbol', async () => {
+  // Shifted by K - 20, this ESI is source symbol 11 modulo 2^24.
+  const wrapping = short.symbol(0xffffff, new Uint8Array(T).fill(0xee), crc32(short.data));
+  const packets = [wrapping, ...short.sources.filter(({ esi }) => esi !== 11), short.repair(20, 0)];
+  assert.deepEqual(await recover(packets), [short.data]);
+});
 
 for (const [name, maxSbLen, symbols] of [
   ['refuses a source block too large to pad', 8193, [new Uint8Array(T)]],
