@@ -74,3 +74,38 @@ test('a throwing check or throwing telemetry fails closed / never alters playbac
   await assert.rejects(g.subscribe(cfg), { code: 'admission-denied' });
   assert.deepEqual(joins, []);
 });
+
+test('installed as its own window.multicast it refuses instead of recursing', async () => {
+  const s: Record<string, unknown> = {};
+  let n = 0;
+  const g = createAdmittedRouteGateway({ consent: () => { n++; return true; }, manifestValid: () => true }, s);
+  s.multicast = g;
+  await assert.rejects(g.subscribe(cfg), { code: 'capability-unsupported' });
+  assert.equal(n, 0);
+});
+
+test('a failed join reports join-failed, not no-provider', async () => {
+  const events: RouteSessionTelemetry[] = [];
+  const s = { multicast: { async subscribe() { throw Object.assign(new Error('x'), { code: 'subscription-failed' }); } } };
+  const g = createAdmittedRouteGateway({ consent: () => true, manifestValid: () => true, onSession: (e) => events.push(e) }, s);
+  await assert.rejects(g.subscribe(cfg), { code: 'subscription-failed' });
+  assert.deepEqual(events, [{ path: 'http', transport: 'http', reason: 'join-failed' }]);
+});
+
+test('null config is a coded rejection, not a TypeError', async () => {
+  const { g } = gateway('none', true, true);
+  await assert.rejects(g.subscribe(null as unknown as object), (e: { code?: string }) => typeof e.code === 'string');
+});
+
+test('throwing/rejecting/non-true checks and a throwing onSession on success', async () => {
+  for (const manifestValid of [() => { throw new Error('m'); }, () => Promise.reject(new Error('m')), () => 1 as unknown as boolean]) {
+    const { s, joins } = scope('native');
+    const g = createAdmittedRouteGateway({ consent: () => true, manifestValid }, s);
+    await assert.rejects(g.subscribe(cfg), { code: 'admission-denied' });
+    assert.deepEqual(joins, []);
+  }
+  const { s, joins } = scope('native');
+  const g = createAdmittedRouteGateway({ consent: () => true, manifestValid: () => true, onSession() { throw new Error('t'); } }, s);
+  await g.subscribe(cfg);
+  assert.deepEqual(joins, ['native']);
+});
