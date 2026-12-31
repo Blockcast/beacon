@@ -81,7 +81,15 @@ test('installed as its own window.multicast it refuses instead of recursing', as
   const g = createAdmittedRouteGateway({ consent: () => { n++; return true; }, manifestValid: () => true }, s);
   s.multicast = g;
   await assert.rejects(g.subscribe(cfg), { code: 'capability-unsupported' });
-  assert.equal(n, 0);
+  assert.equal(n, 1);
+});
+
+test('installed as its own window.multicast, a native receiver still serves the join', async () => {
+  const { s, joins } = scope('native');
+  const g = createAdmittedRouteGateway({ consent: () => true, manifestValid: () => true }, s);
+  s.multicast = g;
+  await g.subscribe(cfg);
+  assert.deepEqual(joins, ['native']);
 });
 
 test('a failed join reports join-failed, not no-provider', async () => {

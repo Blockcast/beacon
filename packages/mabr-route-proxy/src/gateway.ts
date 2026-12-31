@@ -219,15 +219,14 @@ export interface AdmissionOptions {
  * `start()`. Admission and telemetry run once per `subscribe`, i.e. per endpoint.
  */
 export function createAdmittedRouteGateway(options: AdmissionOptions, scope: object = globalThis): ReturnType<typeof createRouteGateway> {
-  const inner = createRouteGateway(scope);
+  // The inner gateway sees this one as no window.multicast: installed there it would subscribe through itself.
+  // Reflect.get with the real scope as receiver keeps window getters working.
+  const view = new Proxy(scope, { get: (t, k) => (k === 'multicast' && (t as { multicast?: unknown }).multicast === admitted ? undefined : Reflect.get(t, k, t)) });
+  const inner = createRouteGateway(view);
   const report = (event: RouteSessionTelemetry) => { try { options.onSession?.(event); } catch { /* telemetry never alters playback */ } };
   const check = async (fn: () => boolean | Promise<boolean>) => { try { return (await fn()) === true; } catch { return false; } };
   const admitted: ReturnType<typeof createRouteGateway> = {
     async subscribe(config: object) {
-      // Installed as its own window.multicast the inner gateway would call back into this one forever.
-      if ((scope as { multicast?: unknown }).multicast === admitted) {
-        throw Object.assign(new Error('admitted gateway cannot be installed as window.multicast of its own scope'), { code: 'capability-unsupported' });
-      }
       const transport = (config as Config | null | undefined)?.origin ?? 'ip-multicast';
       const denied = !(await check(options.consent)) ? 'consent-denied'
         : !(await check(() => options.manifestValid(config))) ? 'manifest-invalid'
