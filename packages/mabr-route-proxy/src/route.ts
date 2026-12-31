@@ -60,6 +60,8 @@ export interface RouteWasmExports {
   route_pop_raptorq_num_sub_blks?(): number;
   route_pop_raptorq_sym_align_param?(): number;
   route_pop_raptorq_codepoint?(): number;
+  route_pop_raptorq_has_block_crc?(): number;
+  route_pop_raptorq_block_crc?(): number | bigint;
   route_pop_raptorq_dstip?(): number | bigint;
   route_pop_raptorq_dstip_len?(): number;
   route_pop_raptorq_srcip?(): number | bigint;
@@ -131,6 +133,8 @@ export interface RouteRaptorQPacket {
   sourceIP: string;
   contentType: string;
   contentLocation: string;
+  /** CRC-32 of the source block; null on a symbol without one, undefined if the parser exports none. */
+  blockCrc?: number | null;
 }
 
 export interface RouteRaptorQOptions {
@@ -448,9 +452,20 @@ interface RouteRaptorQGeometry {
   expectedBlocks: number;
 }
 
+interface RouteRaptorQReading {
+  decoder: RouteRaptorQDecoderHandle;
+  /** Added to a repair ESI to get its position in the codeword; Infinity leaves repair out. */
+  repairShift: number;
+}
+
 interface RouteRaptorQBlock {
-  decoder: RouteRaptorQDecoderHandle | undefined;
+  byteLength: number;
+  sourceSymbols: number;
+  readings: RouteRaptorQReading[];
   data: Uint8Array | undefined;
+  crc: number | undefined;
+  /** Symbols of a short block, kept until it decodes or its other readings start from them. */
+  received: Pick<RouteRaptorQPacket, 'esi' | 'symbol'>[] | undefined;
 }
 
 interface RouteRaptorQObject extends RouteRaptorQGeometry {
@@ -561,7 +576,7 @@ function blockByteLength(object: RouteRaptorQObject, sbn: number): number {
   return Math.min(object.blockLength, object.transferLength - sbn * object.blockLength);
 }
 
-function makeBlockDecoder(module: RouteRaptorQWasmModule, object: RouteRaptorQObject, sbn: number): RouteRaptorQDecoderHandle {
+function makeBlockDecoder(module: RouteRaptorQWasmModule, object: RouteRaptorQObject, sourceSymbols: number): RouteRaptorQDecoderHandle {
   // Each block is decoded as its own RFC 6330 object of MaxSbLen symbols, a short
   // final block zero-padded. Decode one SBN at a time and normalize its SBN to
   // zero below.
@@ -575,7 +590,7 @@ function makeBlockDecoder(module: RouteRaptorQWasmModule, object: RouteRaptorQOb
   // The padding is never sent, so the decoder starts with it.
   const zeros = new Uint8Array(object.symbolSize);
   try {
-    for (let esi = Math.ceil(blockByteLength(object, sbn) / object.symbolSize); esi < object.maxSbLen; esi++) {
+    for (let esi = sourceSymbols; esi < object.maxSbLen; esi++) {
       decoder.add_packet(makeEncodingPacket({ esi, symbol: zeros }));
     }
   } catch (error) {
@@ -584,6 +599,42 @@ function makeBlockDecoder(module: RouteRaptorQWasmModule, object: RouteRaptorQOb
     throw error;
   }
   return decoder;
+}
+
+const CRC32_TABLE = Uint32Array.from({ length: 256 }, (_, index) => {
+  let value = index;
+  for (let bit = 0; bit < 8; bit++) value = value & 1 ? 0xedb88320 ^ (value >>> 1) : value >>> 1;
+  return value;
+});
+
+function crc32(bytes: Uint8Array): number {
+  let crc = 0xffffffff;
+  for (const byte of bytes) crc = CRC32_TABLE[(crc ^ byte) & 0xff]! ^ (crc >>> 8);
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+/** Feeds symbols to some readings of a block; returns its bytes from the first that decodes and fits the CRC. */
+function feedBlock(
+  block: RouteRaptorQBlock,
+  readings: RouteRaptorQReading[],
+  symbols: Pick<RouteRaptorQPacket, 'esi' | 'symbol'>[],
+): Uint8Array | undefined {
+  for (const reading of readings) {
+    const { decoder, repairShift } = reading;
+    for (const { esi, symbol } of symbols) {
+      const position = esi < block.sourceSymbols ? esi : esi + repairShift;
+      // The decoder's 24-bit ESI would wrap onto a source symbol.
+      if (position > MAX_RFC6330_ESI) continue;
+      if (!decoder.add_packet(makeEncodingPacket({ esi: position, symbol })) && !decoder.is_complete()) continue;
+      const data = new Uint8Array(decoder.get_result()).subarray(0, block.byteLength).slice();
+      // Source symbols alone cannot be read wrongly, so their block needs no CRC.
+      if (block.crc === undefined || repairShift === Infinity || crc32(data) === block.crc) return data;
+      block.readings = block.readings.filter((other) => other !== reading);
+      decoder.free();
+      break;
+    }
+  }
+  return undefined;
 }
 
 function makeEncodingPacket(packet: Pick<RouteRaptorQPacket, 'esi' | 'symbol'>): Uint8Array {
@@ -647,6 +698,9 @@ function popRaptorQ(exports: RouteWasmExports): RouteRaptorQPacket {
     numSubBlks: optionalNumber(exports, exports.route_pop_raptorq_num_sub_blks, 1, 'sub-block count'),
     symAlignParam: optionalNumber(exports, exports.route_pop_raptorq_sym_align_param, 8, 'symbol alignment'),
     codepoint: optionalNumber(exports, exports.route_pop_raptorq_codepoint, 0, 'codepoint'),
+    blockCrc: exports.route_pop_raptorq_has_block_crc && exports.route_pop_raptorq_block_crc
+      ? exports.route_pop_raptorq_has_block_crc() === 1 ? Number(exports.route_pop_raptorq_block_crc()) >>> 0 : null
+      : undefined,
     dstIP: readOptionalString(exports, exports.route_pop_raptorq_dstip, exports.route_pop_raptorq_dstip_len),
     sourceIP: readOptionalString(exports, exports.route_pop_raptorq_srcip, exports.route_pop_raptorq_srcip_len),
     contentType: readOptionalString(exports, exports.route_pop_raptorq_type, exports.route_pop_raptorq_type_len),
@@ -758,16 +812,41 @@ export class RouteRaptorQCollector {
       let block = object.blocks.get(packet.sbn);
       if (!block) {
         if (packet.sbn >= object.expectedBlocks || object.blocks.size >= this.#maxBlocksPerObject) return;
-        block = { decoder: makeBlockDecoder(this.#module, object, packet.sbn), data: undefined };
+        const byteLength = blockByteLength(object, packet.sbn);
+        const sourceSymbols = Math.ceil(byteLength / object.symbolSize);
+        block = {
+          byteLength,
+          sourceSymbols,
+          readings: [{ decoder: makeBlockDecoder(this.#module, object, sourceSymbols), repairShift: 0 }],
+          data: undefined,
+          crc: undefined,
+          received: sourceSymbols < object.maxSbLen && packet.blockCrc !== undefined ? [] : undefined,
+        };
         object.blocks.set(packet.sbn, block);
       }
       if (block.data) return;
-      let complete = block.decoder?.add_packet(makeEncodingPacket(packet)) ?? false;
-      if (!complete) complete = block.decoder?.is_complete() ?? false;
-      if (complete) {
-        block.data = new Uint8Array(block.decoder!.get_result()).subarray(0, blockByteLength(object, packet.sbn)).slice();
-        block.decoder!.free();
-        block.decoder = undefined;
+      if (block.received) {
+        block.received.push({ esi: packet.esi, symbol: packet.symbol.slice() });
+        block.crc = packet.blockCrc ?? block.crc;
+      }
+      block.data = feedBlock(block, block.readings, [packet]);
+      // Repair of a short block can be numbered from MaxSbLen, as read so far, or from the block's
+      // own symbol count. Packets do not say which, so only a decode that fits the CRC proves the second.
+      // shortcut: repair without a CRC is always read the first way, until every repair symbol carries one.
+      if (!block.data && block.crc !== undefined && block.received && block.received.length >= block.sourceSymbols) {
+        const { received } = block;
+        block.received = undefined;
+        for (const repairShift of [object.maxSbLen - block.sourceSymbols, Infinity]) {
+          const reading = { decoder: makeBlockDecoder(this.#module, object, block.sourceSymbols), repairShift };
+          block.readings.push(reading);
+          block.data = feedBlock(block, [reading], received);
+          if (block.data) break;
+        }
+      }
+      if (block.data) {
+        for (const { decoder } of block.readings) decoder.free();
+        block.readings = [];
+        block.received = undefined;
       }
       if (object.blocks.size < object.expectedBlocks) return;
       for (let sbn = 0; sbn < object.expectedBlocks; sbn++) {
@@ -804,7 +883,9 @@ export class RouteRaptorQCollector {
     if (!object) return;
     this.#objects.delete(key);
     for (const block of object.blocks.values()) {
-      try { block.decoder?.free(); } catch { /* a failed decoder is already unusable */ }
+      for (const { decoder } of block.readings) {
+        try { decoder.free(); } catch { /* a failed decoder is already unusable */ }
+      }
     }
   }
 
