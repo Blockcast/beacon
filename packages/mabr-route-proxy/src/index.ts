@@ -66,5 +66,5 @@ export type {
   ShakaRoutePlayer,
 } from './route-health.ts';
 
-export { createMulticastReceiverGateway, createRouteGateway } from './gateway.ts';
-export type { RouteProvider } from './gateway.ts';
+export { createAdmittedRouteGateway, createMulticastReceiverGateway, createRouteGateway } from './gateway.ts';
+export type { AdmissionOptions, RoutePath, RouteProvider, RouteSessionTelemetry } from './gateway.ts';
