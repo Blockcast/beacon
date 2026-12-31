@@ -18,6 +18,17 @@
   under neither numbering is not delivered. Repair without the CRC is read as
   numbered from MaxSbLen, as before.
 - A RaptorQ source block of more than 8192 symbols is now refused.
+- A RaptorQ symbol of the wrong size, truncated or oversized, no longer discards
+  the symbols already collected for an object, and no longer blocks later good
+  ones when it arrives first. Symbols are collected separately per symbol size
+  and transfer length, up to three sets per object, and the first set that
+  decodes is delivered. The size that arrives first is always collected. Any
+  other size shorter than the declared one is used only while no full-size
+  symbol of the object has arrived.
+- Two objects that overlap on a reused TOI are both delivered if their transfer
+  lengths differ and their symbols have the declared size.
+- An object recovered after a symbol of another size keeps its own
+  Content-Location; the one of the other size is used only when it has none.
 
 ## 0.3.0
 

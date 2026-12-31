@@ -227,7 +227,9 @@ object, 4,096 decoded source blocks per object, and 262,144 symbols per object b
 default; set the `raptorq.max*` options when the service's announced geometry
 requires a different resource budget. A source block of more than 8,192 symbols
 is refused: this limit is not configurable, and such an object gets no FEC
-recovery and no error is reported.
+recovery and no error is reported. If the symbols of an object arrive in
+different sizes, up to three sets are collected, and together they stay within
+these limits.
 
 The browser E2E test uses the checked-out ATSC 3 parser, the real
 `fec-raptorq` WASM module, and Shaka's test CMAF assets. It drops one source

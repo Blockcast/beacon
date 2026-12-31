@@ -1,7 +1,7 @@
 import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { crc32 } from 'node:zlib';
-import { createRouteMabrSession, type RouteGateway } from './route.ts';
+import { createRouteMabrSession, type RouteGateway, type RouteObject } from './route.ts';
 
 interface SymbolPacket {
   tsi: bigint;
@@ -294,10 +294,11 @@ const K = 32;
 // symbol only if the decoder has the encoder's K and the sender's zero padding.
 class ParityDecoder {
   readonly k: number;
+  readonly size: number;
   readonly symbols = new Map<number, Uint8Array>();
-  constructor(k: number) { this.k = k; }
+  constructor(k: number, size: number) { this.k = k; this.size = size; }
   static with_params(length: bigint, symbolSize: number): ParityDecoder {
-    return new ParityDecoder(Math.ceil(Number(length) / symbolSize));
+    return new ParityDecoder(Math.ceil(Number(length) / symbolSize), symbolSize);
   }
   add_packet(value: Uint8Array): boolean {
     this.symbols.set((value[1] << 16) | (value[2] << 8) | value[3], value.slice(4));
@@ -305,10 +306,10 @@ class ParityDecoder {
   }
   is_complete(): boolean { return this.symbols.size >= this.k; }
   get_result(): Uint8Array {
-    const lost = new Uint8Array(T).fill(this.k);
+    const lost = new Uint8Array(this.size).fill(this.k);
     for (const symbol of this.symbols.values()) symbol.forEach((byte, i) => { lost[i] ^= byte; });
-    const result = new Uint8Array(this.k * T);
-    for (let esi = 0; esi < this.k; esi++) result.set(this.symbols.get(esi) ?? lost, esi * T);
+    const result = new Uint8Array(this.k * this.size);
+    for (let esi = 0; esi < this.k; esi++) result.set(this.symbols.get(esi) ?? lost, esi * this.size);
     return result;
   }
   free(): void {}
@@ -357,10 +358,12 @@ for (const [name, length] of [['a one-block object', 2 * T + 3], ['a short last 
 class PositionParityDecoder extends ParityDecoder {
   static built = 0;
   static open = 0;
+  static mostOpen = 0;
   static with_params(length: bigint, symbolSize: number): PositionParityDecoder {
     PositionParityDecoder.built += 1;
     PositionParityDecoder.open += 1;
-    return new PositionParityDecoder(Math.ceil(Number(length) / symbolSize));
+    PositionParityDecoder.mostOpen = Math.max(PositionParityDecoder.mostOpen, PositionParityDecoder.open);
+    return new this(Math.ceil(Number(length) / symbolSize), symbolSize);
   }
   add_packet(value: Uint8Array): boolean {
     const position = (value[1] << 16) | (value[2] << 8) | value[3];
@@ -388,23 +391,29 @@ function shortBlock(sourceSymbols: number) {
   };
 }
 
-async function recover(packets: SymbolPacket[], exportsBlockCrc = true): Promise<Uint8Array[]> {
+async function recoverObjects(
+  packets: SymbolPacket[], exportsBlockCrc = true, RaptorQDecoder = PositionParityDecoder, limits = {},
+): Promise<RouteObject[]> {
   const route = routeFixture(exportsBlockCrc);
   const gateway = gatewayFixture();
   route.setPackets(packets);
-  const recovered: Uint8Array[] = [];
+  const recovered: RouteObject[] = [];
   const session = createRouteMabrSession({
     gateway: gateway.gateway,
     wasm: { exports: route.exports },
     group: '239.21.4.1',
     port: 5004,
-    raptorq: { wasm: { RaptorQDecoder: PositionParityDecoder }, onRecovered: (object) => recovered.push(object.data) },
+    raptorq: { wasm: { RaptorQDecoder }, ...limits, onRecovered: (object) => recovered.push(object) },
   });
   await session.start();
   gateway.deliver();
   await session.stop();
   assert.equal(PositionParityDecoder.open, 0, 'every decoder is freed');
   return recovered;
+}
+
+async function recover(...args: Parameters<typeof recoverObjects>): Promise<Uint8Array[]> {
+  return (await recoverObjects(...args)).map((object) => object.data);
 }
 
 for (const count of [20, K - 1]) {
@@ -491,6 +500,140 @@ for (const [name, maxSbLen, symbols] of [
     assert.deepEqual(recovered, []);
     await session.stop();
   });
+}
+
+// Every T-byte symbol is good and takes the next ESI; the others are bad, at ESI 0 unless given as [size, ESI].
+function mixedSizes(declared: number, sizes: readonly (number | readonly [number, number])[], maxSbLen?: number) {
+  const k = sizes.filter((size) => size === T).length;
+  const data = Uint8Array.from({ length: k * T }, (_, index) => index % 251);
+  let good = 0;
+  const packets = sizes.map((entry) => {
+    const [size, esi] = typeof entry === 'number' ? [entry, entry === T ? good++ : 0] : entry;
+    const symbol = entry === T ? data.subarray(esi * T, (esi + 1) * T) : new Uint8Array(size).fill(0xee);
+    return packet({ esi, symbol, transferLength: data.length, symbolSize: declared, maxSbLen: maxSbLen ?? k, maxNumEs: 0, symAlignParam: 4 });
+  });
+  return { data, packets };
+}
+
+// `declared` is the size the parser reports; the good symbols are T bytes in every case.
+for (const [name, declared, sizes] of [
+  ['a truncated symbol does not discard collected symbols', T, [T, 3, T]],
+  ['a truncated first symbol does not block later good ones', T, [4, T, T]],
+  ['a truncated symbol under a stale small size does not discard collected symbols', 1, [T, 3, T]],
+  ['a truncated first symbol under a stale small size does not block later good ones', 1, [4, T, T]],
+  ['an oversized first symbol does not block later good ones', T, [12, T, T]],
+  ['two agreeing symbols settle the size against a larger one', T, [T, T, 12, T]],
+  ['a symbol large enough to be the whole object is not delivered as the object', T, [T, 2 * T, T]],
+  ['an oversized second symbol does not evict a good first one', T, [T, 12, T]],
+  ['a truncated second symbol of the stale small size does not evict a good first one', 4, [T, 4, T]],
+  ['a repeat of a bad symbol does not count as a second one', T, [12, T, 12, T]],
+  ['two different wrong sizes do not discard a good symbol', T, [T, 12, 16, T, T]],
+  ['a stale small size: bad symbols before and after a good one', 4, [4, T, 12, T]],
+  ['a stale small size: a good symbol survives two bad sizes', 4, [T, 12, 16, T, T]],
+  ['three bad sizes do not keep the good size out', 1, [4, 12, 16, T, T, T]],
+  ['three bad sizes do not push out a good first symbol', T, [T, 12, 16, 20, T, T]],
+  ['two bad symbols of one size do not block a good first size', 1, [T, [4, 0], [4, 1], T, T, T, T, T]],
+  ['a declared size larger than every good symbol, and one bad symbol of that size', 12, [T, 12, T, T]],
+  ['a late bad symbol does not complete a second, wrong object', T, [T, [12, 0], T, T, [12, 1]]],
+  ['a declared size larger than every symbol', 12, [T, T, T]],
+  ['a declared size of twice the real one', 2 * T, [T, T, T]],
+] as const) {
+  test(name, async () => {
+    const { data, packets } = mixedSizes(declared, sizes);
+    assert.deepEqual(await recover(packets), [data]);
+  });
+}
+
+// Zero-padded to K symbols, the bad ones here would decode to wrong bytes if they all counted.
+for (const [name, bad, count] of [['truncated', 4, 6], ['oversized', 12, 2]] as const) {
+  test(`${name} symbols of one size do not decode once good ones are there`, async () => {
+    const symbols = Array.from({ length: count }, (_, esi) => [bad, esi] as const);
+    const { data, packets } = mixedSizes(T, [T, T, ...symbols, T], K);
+    assert.deepEqual(await recover(packets), [data]);
+  });
+}
+
+test('one full-size symbol is enough to ignore truncated ones', async () => {
+  const cut = Array.from({ length: 6 }, (_, esi) => [4, esi] as const);
+  const { data, packets } = mixedSizes(T, [T, ...cut, T, T], K);
+  assert.deepEqual(await recover(packets), [data]);
+});
+
+test('tries a bounded number of symbol sizes for one object', async () => {
+  PositionParityDecoder.mostOpen = 0;
+  assert.deepEqual(await recover(mixedSizes(1, [4, 12, 16, 20, 24, 28, T, T, T, T], K).packets.slice(0, -1)), []);
+  assert.equal(PositionParityDecoder.mostOpen, 3);
+});
+
+test('all sizes of one object share its limits', async () => {
+  const { data, packets } = mixedSizes(T, [T, 12, 16, T, T]);
+  const run = async (limits: object): Promise<[Uint8Array[], number]> => {
+    PositionParityDecoder.mostOpen = 0;
+    return [await recover(packets, true, PositionParityDecoder, limits), PositionParityDecoder.mostOpen];
+  };
+  assert.deepEqual(await run({}), [[data], 3]);
+  assert.deepEqual(await run({ maxObjectBytes: 2 * data.length }), [[data], 2]);
+  assert.deepEqual(await run({ maxObjectBytes: data.length }), [[data], 1]);
+  assert.deepEqual(await run({ maxSymbolsPerObject: 5 }), [[data], 3]);
+  assert.deepEqual(await run({ maxSymbolsPerObject: 4 }), [[], 3]);
+});
+
+for (const [step, maxSbLen] of [['building', K], ['feeding', 2]] as const) {
+  test(`a throw while ${step} the decoder of a bad size keeps the good symbols`, async () => {
+    let thrown = 0;
+    class ThrowingDecoder extends PositionParityDecoder {
+      add_packet(value: Uint8Array): boolean {
+        if (value.length === 4 + 12) { thrown += 1; throw new Error('boom'); }
+        return super.add_packet(value);
+      }
+    }
+    const { data, packets } = mixedSizes(T, [T, 12, T], maxSbLen);
+    assert.deepEqual(await recover(packets, true, ThrowingDecoder), [data]);
+    assert.equal(thrown, 1);
+  });
+}
+
+for (const [name, locations, expected] of [
+  ['the location that only a symbol of another size carried is used', ['live/a.m4s', '', ''], 'live/a.m4s'],
+  ['an own location goes before that of another size', ['live/old.m4s', '', 'live/new.m4s'], 'live/new.m4s'],
+] as const) {
+  test(name, async () => {
+    const { data, packets } = mixedSizes(T, [12, T, T]);
+    const recovered = await recoverObjects(packets.map((symbol, i) => ({ ...symbol, contentLocation: locations[i] })));
+    assert.deepEqual(recovered.map((object) => [object.contentLocation, object.data]), [[expected, data]]);
+  });
+}
+
+test('one bad symbol as long as the short last one does not block the object under a stale small size', async () => {
+  // The real short symbol joins the bad one: under this declared size it cannot be padded.
+  const packets = [firstSource, short.symbol(0, new Uint8Array(3)), short.sources[19], ...short.sources.slice(1, -1), short.repair(K, 0)];
+  assert.deepEqual(await recover(packets.map((symbol) => ({ ...symbol, symbolSize: 1 }))), [short.data]);
+});
+
+test('two objects that overlap on one TOI are both delivered', async () => {
+  const older = mixedSizes(T, [T, T, T]);
+  const newer = mixedSizes(T, [T, T, T, T]);
+  const packets = [...older.packets.slice(0, 2), ...newer.packets, older.packets[2]];
+  assert.deepEqual(await recover(packets), [newer.data, older.data]);
+});
+
+for (const [numbering, first] of [['MaxSbLen', K], ['its symbol count', 20]] as const) {
+  const packets = [...lossy, short.repair(first, 0), short.repair(first, 1)];
+  for (const size of [3, 5, 12]) {
+    test(`one ${size}-byte symbol at any point does not disturb repair numbered from ${numbering}`, async () => {
+      for (let at = 0; at < packets.length; at++) {
+        const bad = short.symbol(0, new Uint8Array(size), crc32(short.data));
+        assert.deepEqual(await recover([...packets.slice(0, at), bad, ...packets.slice(at)]), [short.data]);
+      }
+    });
+  }
+  for (const declared of [1, 12]) {
+    test(`a declared size of ${declared} instead of ${T} does not disturb repair numbered from ${numbering}`, async () => {
+      // The lost symbol is the short last one: with a wrong declared size it cannot be padded.
+      const symbols = [...short.sources.slice(0, -1), short.repair(first, 0), short.repair(first, 1)];
+      assert.deepEqual(await recover(symbols.map((symbol) => ({ ...symbol, symbolSize: declared }))), [short.data]);
+    });
+  }
 }
 
 test('frees the decoder when feeding the padding throws', async () => {
@@ -629,15 +772,17 @@ for (const completedByRouteWasm of [true, false]) {
   });
 }
 
-test('a stale object with other geometry does not block the new one', async (t) => {
-  const { session, recovered, symbol } = collectorFixture(t);
-  await session.start();
-  symbol(0, 0, 1, 7);
-  symbol(60_000, 1, 2);
-  symbol(60_000, 2, 3);
-  assert.deepEqual(recovered, [[2, 2, 2, 2, 3, 3, 3, 3]]);
-  await session.stop();
-});
+for (const [age, at] of [['stale', 60_000], ['recent', 1_000]] as const) {
+  test(`a ${age} object with other geometry does not block the new one`, async (t) => {
+    const { session, recovered, symbol } = collectorFixture(t);
+    await session.start();
+    symbol(0, 0, 1, 7);
+    symbol(at, 1, 2);
+    symbol(at, 2, 3);
+    assert.deepEqual(recovered, [[2, 2, 2, 2, 3, 3, 3, 3]]);
+    await session.stop();
+  });
+}
 
 test('keeps an object while its symbols keep arriving', async (t) => {
   const { session, recovered, symbol } = collectorFixture(t);

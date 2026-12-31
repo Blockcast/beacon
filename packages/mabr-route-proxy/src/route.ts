@@ -491,6 +491,8 @@ const DEFAULT_MAX_RAPTORQ_BLOCKS = 4096;
 const DEFAULT_MAX_RAPTORQ_SYMBOLS = 262144;
 // Longer than the gaps inside one object.
 const MAX_RAPTORQ_SYMBOL_GAP_MS = 5000;
+// Symbol sizes collected at once for one object; at the limit the newest of those with the fewest symbols goes.
+const MAX_RAPTORQ_SIZES = 3;
 // Each block decoder is fed up to this many padding symbols synchronously, so it is
 // far below RFC 6330's 56403. A larger block is refused: clamping changes the codeword.
 const MAX_RAPTORQ_BLOCK_SYMBOLS = 8192;
@@ -733,7 +735,8 @@ export class RouteRaptorQCollector {
   readonly #maxBlocksPerObject: number;
   readonly #maxSymbolsPerObject: number;
   readonly #onRecovered: ((object: RouteObject) => void) | undefined;
-  readonly #objects = new Map<string, RouteRaptorQObject>();
+  /** One entry per object, with one attempt per symbol size (or other geometry) seen for it. */
+  readonly #objects = new Map<string, RouteRaptorQObject[]>();
 
   constructor(options: RouteRaptorQOptions) {
     this.#module = options.wasm;
@@ -745,31 +748,33 @@ export class RouteRaptorQCollector {
   }
 
   ingest(packet: RouteRaptorQPacket): void {
-    let key: string | undefined;
+    let object: RouteRaptorQObject | undefined;
     try {
       if (packet.symbol.length === 0 || !Number.isSafeInteger(packet.sbn) || packet.sbn < 0 || packet.sbn > MAX_RFC6330_SBN ||
           packet.esi < 0 || packet.esi > MAX_RFC6330_ESI) return;
-      // The object's last source symbol can arrive short; it is decoded zero-padded.
+      const key = objectKey(packet);
+      const now = performance.now();
+      // Senders reuse TOIs: symbols this old belong to an earlier object and would corrupt the new one.
+      for (const old of this.#objects.get(key) ?? []) {
+        if (now - old.lastSymbolAt > MAX_RAPTORQ_SYMBOL_GAP_MS) this.#drop(old);
+      }
+      const attempts = this.#objects.get(key) ?? [];
+      // The object's last source symbol can arrive short; it is decoded zero-padded, unless
+      // all symbols so far have that size, so that it looks like the real one.
       if (packet.symbol.length < packet.symbolSize && packet.symbolSize <= 0xffff && packet.esi < packet.maxSbLen &&
           packet.sbn * packet.maxSbLen + packet.esi === Math.ceil(packet.transferLength / packet.symbolSize) - 1 &&
-          packet.symbol.length === packet.transferLength - (packet.sbn * packet.maxSbLen + packet.esi) * packet.symbolSize) {
+          packet.symbol.length === packet.transferLength - (packet.sbn * packet.maxSbLen + packet.esi) * packet.symbolSize &&
+          (attempts.length === 0 || attempts.some((attempt) => attempt.symbolSize !== packet.symbol.length))) {
         const symbol = new Uint8Array(packet.symbolSize);
         symbol.set(packet.symbol);
         packet = { ...packet, symbol };
       }
+      const declaredSize = packet.symbolSize;
       // The symbol bytes are the authoritative wire size. Older route.wasm
       // objects can retain the source FDT's ESLen while exposing a repair
       // symbol with its RaptorQ FTI size.
       if (packet.symbolSize !== packet.symbol.length) {
         packet = { ...packet, symbolSize: packet.symbol.length };
-      }
-      key = objectKey(packet);
-      let object = this.#objects.get(key);
-      const now = performance.now();
-      // Senders reuse TOIs: symbols this old belong to an earlier object and would corrupt the new one.
-      if (object && now - object.lastSymbolAt > MAX_RAPTORQ_SYMBOL_GAP_MS) {
-        this.reset(key);
-        object = undefined;
       }
       const geometry = raptorqGeometry(packet, {
         maxObjectBytes: this.#maxObjectBytes,
@@ -777,10 +782,25 @@ export class RouteRaptorQCollector {
         maxSymbolsPerObject: this.#maxSymbolsPerObject,
       });
       if (packet.sbn >= geometry.expectedBlocks || (geometry.maxNumEs > 0 && packet.esi >= geometry.maxNumEs)) return;
-      if (object) {
-        if (!sameGeometry(object, geometry)) return;
-      } else {
-        while (this.#objects.size >= this.#maxObjects) this.evictOldest();
+      // One symbol of another size than declared does not tell whether it or the declared size is wrong.
+      // So each size collects its own symbols, and the first to decode is delivered.
+      object = attempts.find((attempt) => sameGeometry(attempt, geometry));
+      const undeclared = geometry.symbolSize !== declaredSize;
+      // The first size always counts. Another shorter one counts only until a symbol of the full size
+      // shows that it was truncated, a longer one until two or more symbols of another size outnumber it.
+      // shortcut: two bad symbols of one size can still win, until the parser reports a size that can be trusted.
+      const outvoted = geometry.symbolSize < declaredSize ? 0 : Math.max(object?.seen.size ?? 0, 1);
+      if (undeclared && object !== attempts[0] && attempts.some((attempt) => attempt.symbolSize >= declaredSize && attempt.seen.size > outvoted)) return;
+      if (!object) {
+        // Such a symbol would be the whole object by itself, and nothing checks its bytes.
+        if (attempts.length > 0 && undeclared && geometry.symbolSize >= geometry.transferLength) return;
+        if (attempts.length >= MAX_RAPTORQ_SIZES) {
+          this.#drop(attempts.reduce((least, attempt) => (attempt.seen.size <= least.seen.size ? attempt : least)));
+        }
+        // All sizes of one object share its limits, so that wrong sizes cannot take more memory.
+        const held = (this.#objects.get(key) ?? []).reduce((sum, attempt) => sum + attempt.transferLength, 0);
+        if (held + geometry.transferLength > this.#maxObjectBytes) return;
+        while (!this.#objects.has(key) && this.#objects.size >= this.#maxObjects) this.evictOldest();
         object = {
           ...geometry,
           key,
@@ -795,7 +815,7 @@ export class RouteRaptorQCollector {
           seen: new Set(),
           lastSymbolAt: now,
         };
-        this.#objects.set(key, object);
+        this.#objects.set(key, [...(this.#objects.get(key) ?? []), object]);
       }
       object.lastSymbolAt = now;
       if (!object.contentLocation && packet.contentLocation) object.contentLocation = packet.contentLocation;
@@ -804,7 +824,7 @@ export class RouteRaptorQCollector {
       object.codepoint = packet.codepoint;
       const packetKey = `${packet.sbn}:${packet.esi}`;
       if (object.seen.has(packetKey)) return;
-      if (object.seen.size >= this.#maxSymbolsPerObject) {
+      if (this.#objects.get(key)!.reduce((sum, attempt) => sum + attempt.seen.size, 0) >= this.#maxSymbolsPerObject) {
         this.reset(key);
         return;
       }
@@ -857,7 +877,16 @@ export class RouteRaptorQCollector {
         const blockData = object.blocks.get(sbn)!.data!;
         data.set(blockData.subarray(0, Math.min(blockData.length, data.length - sbn * object.blockLength)), sbn * object.blockLength);
       }
-      this.reset(key);
+      this.#drop(object);
+      // Another transfer length is another object on a reused TOI, so it stays.
+      for (const attempt of attempts) {
+        if (attempt.transferLength !== object.transferLength) continue;
+        this.#drop(attempt);
+        // Sometimes only a symbol of another size carried these.
+        object.contentLocation ||= attempt.contentLocation;
+        object.contentType ||= attempt.contentType;
+        object.sourceIP ||= attempt.sourceIP;
+      }
       if (!object.contentLocation) return;
       const recovered: RouteObject = {
         tsi: object.tsi,
@@ -874,14 +903,20 @@ export class RouteRaptorQCollector {
       this.#onRecovered?.(recovered);
     } catch {
       // A malformed FTI/symbol must not take down the multicast byte listener.
-      if (key) this.reset(key);
+      if (object) this.#drop(object);
     }
   }
 
   reset(key: string): void {
-    const object = this.#objects.get(key);
-    if (!object) return;
-    this.#objects.delete(key);
+    for (const attempt of this.#objects.get(key) ?? []) this.#drop(attempt);
+  }
+
+  /** Frees one attempt and leaves the other sizes; does nothing if it is already gone. */
+  #drop(object: RouteRaptorQObject): void {
+    const attempts = this.#objects.get(object.key);
+    if (!attempts?.includes(object)) return;
+    if (attempts.length > 1) this.#objects.set(object.key, attempts.filter((attempt) => attempt !== object));
+    else this.#objects.delete(object.key);
     for (const block of object.blocks.values()) {
       for (const { decoder } of block.readings) {
         try { decoder.free(); } catch { /* a failed decoder is already unusable */ }
