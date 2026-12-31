@@ -26,7 +26,8 @@
   other size shorter than the declared one is used only while no full-size
   symbol of the object has arrived.
 - Two objects that overlap on a reused TOI are both delivered if their transfer
-  lengths differ and their symbols have the declared size.
+  lengths differ, their symbols have the declared size, and both fit the byte
+  limit of one object together.
 - An object recovered after a symbol of another size keeps its own
   Content-Location; the one of the other size is used only when it has none.
 

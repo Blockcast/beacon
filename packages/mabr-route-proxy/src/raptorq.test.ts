@@ -572,10 +572,29 @@ test('all sizes of one object share its limits', async () => {
     return [await recover(packets, true, PositionParityDecoder, limits), PositionParityDecoder.mostOpen];
   };
   assert.deepEqual(await run({}), [[data], 3]);
-  assert.deepEqual(await run({ maxObjectBytes: 2 * data.length }), [[data], 2]);
-  assert.deepEqual(await run({ maxObjectBytes: data.length }), [[data], 1]);
-  assert.deepEqual(await run({ maxSymbolsPerObject: 5 }), [[data], 3]);
-  assert.deepEqual(await run({ maxSymbolsPerObject: 4 }), [[], 3]);
+  // Three symbols per block: 24 bytes for the good size, 36 and 48 for the others.
+  assert.deepEqual(await run({ maxObjectBytes: 60 }), [[data], 2]);
+  assert.deepEqual(await run({ maxObjectBytes: 59 }), [[data], 1]);
+  // Over the symbol limit the wrong sizes go first.
+  assert.deepEqual(await run({ maxSymbolsPerObject: 3 }), [[data], 3]);
+});
+
+test('a size that does not fit the byte limit does not push out a good one', async () => {
+  const { data, packets } = mixedSizes(1, [4, 12, T, 20, T, T]);
+  assert.deepEqual(await recover(packets, true, PositionParityDecoder, { maxObjectBytes: 100 }), [data]);
+});
+
+test('the bytes of the size that is dropped do not count against the new one', async () => {
+  const { data, packets } = mixedSizes(1, [4, 12, 16, T, T, T]);
+  assert.deepEqual(await recover(packets, true, PositionParityDecoder, { maxObjectBytes: 110 }), [data]);
+});
+
+test('an object that fits the byte limit is collected even if its whole blocks are larger', async () => {
+  const data = Uint8Array.from({ length: 3 * T }, (_, index) => index);
+  const packets = [[0, 0], [0, 1], [1, 0]].map(([sbn, esi], i) => packet({
+    sbn, esi, symbol: data.subarray(i * T, (i + 1) * T), transferLength: data.length, symbolSize: T, maxSbLen: 2, maxNumEs: 0, numSrcBlks: 2, symAlignParam: 4,
+  }));
+  assert.deepEqual(await recover(packets, true, PositionParityDecoder, { maxObjectBytes: data.length }), [data]);
 });
 
 for (const [step, maxSbLen] of [['building', K], ['feeding', 2]] as const) {
@@ -615,6 +634,9 @@ test('two objects that overlap on one TOI are both delivered', async () => {
   const newer = mixedSizes(T, [T, T, T, T]);
   const packets = [...older.packets.slice(0, 2), ...newer.packets, older.packets[2]];
   assert.deepEqual(await recover(packets), [newer.data, older.data]);
+  // Both count toward the byte limit of the TOI: 24 + 32.
+  assert.deepEqual(await recover(packets, true, PositionParityDecoder, { maxObjectBytes: 56 }), [newer.data, older.data]);
+  assert.deepEqual(await recover(packets, true, PositionParityDecoder, { maxObjectBytes: 55 }), [older.data]);
 });
 
 for (const [numbering, first] of [['MaxSbLen', K], ['its symbol count', 20]] as const) {

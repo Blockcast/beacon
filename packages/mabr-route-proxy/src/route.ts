@@ -574,6 +574,16 @@ function sameGeometry(left: RouteRaptorQGeometry, right: RouteRaptorQGeometry): 
     left.expectedBlocks === right.expectedBlocks;
 }
 
+/** What the decoders of one attempt can take: they are sized in whole blocks. */
+function decoderBytes(geometry: RouteRaptorQGeometry): number {
+  return geometry.blockLength * geometry.expectedBlocks;
+}
+
+/** The attempt with the fewest symbols, the newest of equals. */
+function leastFilled(attempts: RouteRaptorQObject[]): RouteRaptorQObject {
+  return attempts.reduce((least, attempt) => (attempt.seen.size <= least.seen.size ? attempt : least));
+}
+
 function blockByteLength(object: RouteRaptorQObject, sbn: number): number {
   return Math.min(object.blockLength, object.transferLength - sbn * object.blockLength);
 }
@@ -794,12 +804,11 @@ export class RouteRaptorQCollector {
       if (!object) {
         // Such a symbol would be the whole object by itself, and nothing checks its bytes.
         if (attempts.length > 0 && undeclared && geometry.symbolSize >= geometry.transferLength) return;
-        if (attempts.length >= MAX_RAPTORQ_SIZES) {
-          this.#drop(attempts.reduce((least, attempt) => (attempt.seen.size <= least.seen.size ? attempt : least)));
-        }
-        // All sizes of one object share its limits, so that wrong sizes cannot take more memory.
-        const held = (this.#objects.get(key) ?? []).reduce((sum, attempt) => sum + attempt.transferLength, 0);
-        if (held + geometry.transferLength > this.#maxObjectBytes) return;
+        // All attempts of one TOI share its limits, so that wrong sizes cannot take more memory.
+        const victim = attempts.length >= MAX_RAPTORQ_SIZES ? leastFilled(attempts) : undefined;
+        const held = attempts.reduce((sum, attempt) => (attempt === victim ? sum : sum + decoderBytes(attempt)), 0);
+        if (held > 0 && held + decoderBytes(geometry) > this.#maxObjectBytes) return;
+        if (victim) this.#drop(victim);
         while (!this.#objects.has(key) && this.#objects.size >= this.#maxObjects) this.evictOldest();
         object = {
           ...geometry,
@@ -824,9 +833,11 @@ export class RouteRaptorQCollector {
       object.codepoint = packet.codepoint;
       const packetKey = `${packet.sbn}:${packet.esi}`;
       if (object.seen.has(packetKey)) return;
-      if (this.#objects.get(key)!.reduce((sum, attempt) => sum + attempt.seen.size, 0) >= this.#maxSymbolsPerObject) {
-        this.reset(key);
-        return;
+      const live = this.#objects.get(key)!;
+      if (live.reduce((sum, attempt) => sum + attempt.seen.size, 0) >= this.#maxSymbolsPerObject) {
+        const victim = leastFilled(live);
+        this.#drop(victim);
+        if (victim === object) return;
       }
       object.seen.add(packetKey);
       let block = object.blocks.get(packet.sbn);
