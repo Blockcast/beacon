@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { crc32 } from 'node:zlib';
 import { createRouteMabrSession, type RouteGateway } from './route.ts';
 
 interface SymbolPacket {
@@ -17,6 +18,7 @@ interface SymbolPacket {
   symAlignParam: number;
   contentType: string;
   contentLocation: string;
+  blockCrc?: number;
 }
 
 const recoveredBytes = Uint8Array.of(1, 2, 3, 4);
@@ -55,6 +57,8 @@ function routeFixture() {
     route_pop_raptorq_num_sub_blks: () => current()?.numSubBlks ?? 0,
     route_pop_raptorq_sym_align_param: () => current()?.symAlignParam ?? 0,
     route_pop_raptorq_codepoint: () => 8,
+    route_pop_raptorq_has_block_crc: () => (current()?.blockCrc === undefined ? 0 : 1),
+    route_pop_raptorq_block_crc: () => BigInt(current()?.blockCrc ?? 0),
     route_pop_raptorq_type: () => put(3072, current()?.contentType ?? ''),
     route_pop_raptorq_type_len: () => encoder.encode(current()?.contentType ?? '').length,
     route_pop_raptorq_location: () => put(3200, current()?.contentLocation ?? ''),
@@ -380,6 +384,67 @@ test('re-reads a short block once a repair ESI below MaxSbLen shows it is finite
   gateway.deliver();
   assert.deepEqual(recovered, [data]);
   await session.stop();
+});
+
+// Like RaptorQ, a second parity symbol read at the wrong position rebuilds wrong bytes, and a
+// repeated position is ignored.
+class TwoParityDecoder extends ParityDecoder {
+  static with_params(length: bigint, symbolSize: number): TwoParityDecoder {
+    return new TwoParityDecoder(Math.ceil(Number(length) / symbolSize));
+  }
+  add_packet(value: Uint8Array): boolean {
+    const position = (value[1] << 16) | (value[2] << 8) | value[3];
+    if (position <= this.k + 1 && !this.symbols.has(position)) {
+      this.symbols.set(position, value.slice(4).map((byte) => (position === this.k + 1 ? byte ^ 1 : byte)));
+    }
+    return this.is_complete();
+  }
+}
+
+const shortBlock = Uint8Array.from({ length: (K - 2) * T + 3 }, (_, index) => index % 251);
+const shortSources = () => Array.from({ length: K - 1 }, (_, esi) => packet({
+  esi, symbol: shortBlock.subarray(esi * T, (esi + 1) * T), transferLength: shortBlock.length,
+  symbolSize: T, maxSbLen: K, maxNumEs: K + 8,
+}));
+const shortRepair = (esi: number, parityIndex: number, blockCrc: number | undefined) => {
+  const symbol = new Uint8Array(T).fill(K);
+  shortBlock.forEach((byte, i) => { symbol[i % T] ^= byte; });
+  if (parityIndex === 1) for (let i = 0; i < T; i++) symbol[i] ^= 1;
+  return { ...shortSources()[0], esi, symbol, blockCrc };
+};
+
+async function recover(packets: SymbolPacket[]): Promise<Uint8Array[]> {
+  const route = routeFixture();
+  const gateway = gatewayFixture();
+  route.setPackets(packets);
+  const recovered: Uint8Array[] = [];
+  const session = createRouteMabrSession({
+    gateway: gateway.gateway,
+    wasm: { exports: route.exports },
+    group: '239.21.4.1',
+    port: 5004,
+    raptorq: { wasm: { RaptorQDecoder: TwoParityDecoder }, onRecovered: (object) => recovered.push(object.data) },
+  });
+  await session.start();
+  gateway.deliver();
+  await session.stop();
+  return recovered;
+}
+
+const lossy = () => shortSources().filter(({ esi }) => esi !== 1);
+
+test('rebuilds a finite short block exactly when all its repair below MaxSbLen is lost', async () => {
+  // K' = K - 1, so finite repair symbol 1 goes out as ESI K = MaxSbLen and looks live.
+  assert.deepEqual(await recover([...lossy(), shortRepair(K, 1, crc32(shortBlock))]), [shortBlock]);
+});
+
+test('delivers nothing when neither numbering matches the block CRC', async () => {
+  assert.deepEqual(await recover([...lossy(), shortRepair(K, 0, 0x12345678)]), []);
+});
+
+test('still delivers from the source symbols after neither numbering matched', async () => {
+  const [first, lost, ...rest] = shortSources();
+  assert.deepEqual(await recover([first, ...rest, shortRepair(K, 0, 0x12345678), lost]), [shortBlock]);
 });
 
 test('drops a shifted repair ESI that would wrap onto a source symbol', async () => {

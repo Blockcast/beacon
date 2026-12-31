@@ -60,6 +60,8 @@ export interface RouteWasmExports {
   route_pop_raptorq_num_sub_blks?(): number;
   route_pop_raptorq_sym_align_param?(): number;
   route_pop_raptorq_codepoint?(): number;
+  route_pop_raptorq_has_block_crc?(): number;
+  route_pop_raptorq_block_crc?(): number | bigint;
   route_pop_raptorq_dstip?(): number | bigint;
   route_pop_raptorq_dstip_len?(): number;
   route_pop_raptorq_srcip?(): number | bigint;
@@ -131,6 +133,8 @@ export interface RouteRaptorQPacket {
   sourceIP: string;
   contentType: string;
   contentLocation: string;
+  /** IEEE CRC-32 of the source block, on a repair symbol that carries one. */
+  blockCrc?: number;
 }
 
 export interface RouteRaptorQOptions {
@@ -457,6 +461,9 @@ interface RouteRaptorQBlock {
   repairShift: number;
   /** What a short block has received, to decode it again if repairShift changes. */
   received: Pick<RouteRaptorQPacket, 'esi' | 'symbol'>[];
+  crc: number | undefined;
+  /** The decoded bytes were checked, so no later symbol reopens them. */
+  checked: boolean;
 }
 
 interface RouteRaptorQObject extends RouteRaptorQGeometry {
@@ -583,6 +590,31 @@ function makeBlockDecoder(module: RouteRaptorQWasmModule, object: RouteRaptorQOb
   return decoder;
 }
 
+const CRC32_TABLE = Uint32Array.from({ length: 256 }, (_, index) => {
+  let value = index;
+  for (let bit = 0; bit < 8; bit++) value = value & 1 ? 0xedb88320 ^ (value >>> 1) : value >>> 1;
+  return value;
+});
+
+function crc32(bytes: Uint8Array): number {
+  let crc = 0xffffffff;
+  for (const byte of bytes) crc = CRC32_TABLE[(crc ^ byte) & 0xff]! ^ (crc >>> 8);
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+/** Feeds a block's decoder, and returns the decoded block once it has enough symbols. */
+function feedBlock(block: RouteRaptorQBlock, symbols: RouteRaptorQBlock['received']): Uint8Array | undefined {
+  for (const { esi, symbol } of symbols) {
+    const position = esi < block.sourceSymbols ? esi : esi + block.repairShift;
+    // The FEC payload ID holds 24 bits; a larger position would wrap onto a source symbol.
+    if (position > MAX_RFC6330_ESI) continue;
+    if (block.decoder!.add_packet(makeEncodingPacket({ esi: position, symbol })) || block.decoder!.is_complete()) {
+      return new Uint8Array(block.decoder!.get_result());
+    }
+  }
+  return undefined;
+}
+
 function makeEncodingPacket(packet: Pick<RouteRaptorQPacket, 'esi' | 'symbol'>): Uint8Array {
   // fec-raptorq's decoder ABI uses a four-byte RFC 6330 ID. ROUTE's current
   // encoding-6 wire ID is eight bytes, so normalize the block number to zero
@@ -644,6 +676,9 @@ function popRaptorQ(exports: RouteWasmExports): RouteRaptorQPacket {
     numSubBlks: optionalNumber(exports, exports.route_pop_raptorq_num_sub_blks, 1, 'sub-block count'),
     symAlignParam: optionalNumber(exports, exports.route_pop_raptorq_sym_align_param, 8, 'symbol alignment'),
     codepoint: optionalNumber(exports, exports.route_pop_raptorq_codepoint, 0, 'codepoint'),
+    blockCrc: exports.route_pop_raptorq_has_block_crc?.() && exports.route_pop_raptorq_block_crc
+      ? Number(exports.route_pop_raptorq_block_crc()) >>> 0
+      : undefined,
     dstIP: readOptionalString(exports, exports.route_pop_raptorq_dstip, exports.route_pop_raptorq_dstip_len),
     sourceIP: readOptionalString(exports, exports.route_pop_raptorq_srcip, exports.route_pop_raptorq_srcip_len),
     contentType: readOptionalString(exports, exports.route_pop_raptorq_type, exports.route_pop_raptorq_type_len),
@@ -753,38 +788,50 @@ export class RouteRaptorQCollector {
           sourceSymbols: Math.ceil(blockByteLength(object, packet.sbn) / object.symbolSize),
           repairShift: 0,
           received: [],
+          crc: undefined,
+          checked: false,
         };
         object.blocks.set(packet.sbn, block);
       }
       // Finite and file-mode repair of a short block is numbered from its own symbol count, but
       // encodes the MaxSbLen codeword. Live repair starts at MaxSbLen, so an ESI in between
-      // proves the former.
-      // shortcut: until such an ESI arrives a finite block is read as live, and can be rebuilt
-      // wrongly. A repair ask past the object's end also puts such an ESI on a live block, and
-      // shifts its later live repair. Closing either needs the numbering signalled or fixed by the sender.
-      let symbols: RouteRaptorQBlock['received'] = [packet];
-      if (!block.repairShift && packet.esi >= block.sourceSymbols && packet.esi < object.maxSbLen) {
-        block.repairShift = object.maxSbLen - block.sourceSymbols;
+      // suggests the former. The block CRC on repair symbols settles it.
+      // shortcut: without the CRC on repair symbols only the ESI rule is left, which misreads a
+      // finite block until such an ESI arrives.
+      const short = block.sourceSymbols < object.maxSbLen;
+      const otherShift = object.maxSbLen - block.sourceSymbols;
+      const restart = (repairShift: number): void => {
+        block.repairShift = repairShift;
         block.decoder?.free();
         block.decoder = makeBlockDecoder(this.#module, object, packet.sbn);
         block.data = undefined;
+      };
+      if (packet.blockCrc !== undefined) block.crc = packet.blockCrc;
+      let symbols: RouteRaptorQBlock['received'] = [packet];
+      if (!block.checked && !block.repairShift && packet.esi >= block.sourceSymbols && packet.esi < object.maxSbLen) {
+        restart(otherShift);
         symbols = [...block.received, packet];
-        block.received = [];
       }
       if (block.data) return;
-      if (!block.repairShift && block.sourceSymbols < object.maxSbLen) {
-        block.received.push({ esi: packet.esi, symbol: new Uint8Array(packet.symbol) });
+      if (short) block.received.push({ esi: packet.esi, symbol: new Uint8Array(packet.symbol) });
+      let decoded = feedBlock(block, symbols);
+      const length = blockByteLength(object, packet.sbn);
+      const crc = block.crc;
+      if (decoded && short && crc !== undefined) {
+        if (crc32(decoded.subarray(0, length)) !== crc) {
+          restart(block.repairShift ? 0 : otherShift);
+          decoded = feedBlock(block, block.received);
+          if (decoded && crc32(decoded.subarray(0, length)) !== crc) {
+            // Neither numbering fits: keep the source symbols, which cannot be read wrongly.
+            block.received = block.received.filter(({ esi }) => esi < block.sourceSymbols);
+            restart(0);
+            decoded = feedBlock(block, block.received);
+          }
+        }
+        block.checked = decoded !== undefined;
       }
-      let complete = false;
-      for (const { esi, symbol } of symbols) {
-        const position = esi < block.sourceSymbols ? esi : esi + block.repairShift;
-        // The FEC payload ID holds 24 bits; a larger position would wrap onto a source symbol.
-        if (position > MAX_RFC6330_ESI) continue;
-        complete = block.decoder!.add_packet(makeEncodingPacket({ esi: position, symbol })) || block.decoder!.is_complete();
-        if (complete) break;
-      }
-      if (complete) {
-        block.data = new Uint8Array(block.decoder!.get_result()).subarray(0, blockByteLength(object, packet.sbn)).slice();
+      if (decoded) {
+        block.data = decoded.subarray(0, length).slice();
         block.decoder!.free();
         block.decoder = undefined;
       }
