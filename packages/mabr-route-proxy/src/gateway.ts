@@ -189,3 +189,62 @@ export function createRouteGateway(scope: object = globalThis): {
   };
   return gateway;
 }
+
+/** The path that carried (or would carry) a session: the browser's receiver, the IWA bridge, or plain HTTP. */
+export type RoutePath = 'native' | 'iwa' | 'http';
+
+/** One per subscribe attempt. `http` means no multicast join was made. */
+export interface RouteSessionTelemetry {
+  path: RoutePath;
+  /** The config's `origin` (`ip-multicast`, `amt`, ...), or `http` when none was joined. */
+  transport: string;
+  /** Why the session is on HTTP: `consent-denied`, `manifest-invalid`, `no-provider` (no capability) or `join-failed` (a provider rejected the join). */
+  reason?: 'consent-denied' | 'manifest-invalid' | 'no-provider' | 'join-failed';
+}
+
+export interface AdmissionOptions {
+  /** Whether the user has consented to multicast; any throw or non-true is a denial. */
+  consent(): boolean | Promise<boolean>;
+  /** Whether the signed manifest for this session verified; any throw or non-true is a rejection. */
+  manifestValid(config: object): boolean | Promise<boolean>;
+  /** Observes each attempt; its errors never alter playback. */
+  onSession?(event: RouteSessionTelemetry): void;
+}
+
+/**
+ * `createRouteGateway` behind admission: a join needs user consent AND a valid
+ * signed manifest. Otherwise subscribe rejects with `code: 'admission-denied'`
+ * before any provider is touched. The caller keeps using HTTP by catching
+ * that code; with `createRouteMabrSession` a rejected subscribe rejects
+ * `start()`. Admission and telemetry run once per `subscribe`, i.e. per endpoint.
+ */
+export function createAdmittedRouteGateway(options: AdmissionOptions, scope: object = globalThis): ReturnType<typeof createRouteGateway> {
+  // The inner gateway sees this one as no window.multicast: installed there it would subscribe through itself.
+  // Reflect.get with the real scope as receiver keeps window getters working.
+  const view = new Proxy(scope, { get: (t, k) => (k === 'multicast' && (t as { multicast?: unknown }).multicast === admitted ? undefined : Reflect.get(t, k, t)) });
+  const inner = createRouteGateway(view);
+  const report = (event: RouteSessionTelemetry) => { try { options.onSession?.(event); } catch { /* telemetry never alters playback */ } };
+  const check = async (fn: () => boolean | Promise<boolean>) => { try { return (await fn()) === true; } catch { return false; } };
+  const admitted: ReturnType<typeof createRouteGateway> = {
+    async subscribe(config: object) {
+      const transport = (config as Config | null | undefined)?.origin ?? 'ip-multicast';
+      const denied = !(await check(options.consent)) ? 'consent-denied'
+        : !(await check(() => options.manifestValid(config))) ? 'manifest-invalid'
+        : undefined;
+      if (denied) {
+        report({ path: 'http', transport: 'http', reason: denied });
+        throw Object.assign(new Error(`multicast admission refused: ${denied}`), { code: 'admission-denied' });
+      }
+      try {
+        const subscription = await inner.subscribe(config);
+        report({ path: subscription.provider === 'user-agent' ? 'native' : 'iwa', transport });
+        return subscription;
+      } catch (error) {
+        const unsupported = (error as { code?: unknown } | null)?.code === 'capability-unsupported';
+        report({ path: 'http', transport: 'http', reason: unsupported ? 'no-provider' : 'join-failed' });
+        throw error;
+      }
+    },
+  };
+  return admitted;
+}

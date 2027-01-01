@@ -403,3 +403,7 @@ set `ingress: 'native'`, or `'amt'` without a `relay`, to have
 whose S-TSID entry names no source is joined without one, so it goes to
 `window.multicast`; `ingress: 'amt'` without a `relay` gives such a leg the
 SLS source.
+
+## Admission and path telemetry (BLO-61392)
+
+`createAdmittedRouteGateway({ consent, manifestValid, onSession }, scope)` wraps `createRouteGateway`: a join needs user consent **and** a valid signed manifest, otherwise `subscribe` rejects with `code: 'admission-denied'` before any provider is touched; the caller must catch that code and keep using HTTP (with `createRouteMabrSession` a rejected subscribe rejects `session.start()`). Admission and `onSession` run per `subscribe`, i.e. once per endpoint, not once per session. `onSession` receives `{ path: 'native' | 'iwa' | 'http', transport, reason? }` per attempt (`reason`: `consent-denied`, `manifest-invalid`, `no-provider`, `join-failed`). Chromium cases: `node tests/compat/admission.mjs`.
