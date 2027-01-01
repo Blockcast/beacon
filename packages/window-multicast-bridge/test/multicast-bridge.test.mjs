@@ -4203,7 +4203,7 @@ test('multiple frames packed in one chunk all dispatch in order', async () => {
   assert.equal(client.getStats().dataStreamBufferBytes, 0);
 });
 
-test('BCDS delivery credit is cumulative and emitted at the eight-frame send boundary', async () => {
+test('BCDS delivery credit is cumulative and emitted at the sixteen-frame send boundary', async () => {
   const { client, streamIndex, token } = makeAppendHarness();
   const progress = [];
   client._sendControl = (message) => {
@@ -4212,7 +4212,7 @@ test('BCDS delivery credit is cumulative and emitted at the eight-frame send bou
   };
 
   const sevenFrames = new Uint8Array(
-    Array.from({ length: 7 }, (_, value) =>
+    Array.from({ length: 15 }, (_, value) =>
       Array.from(makeLengthPrefixedFrame(u8(value + 1)))
     ).flat(),
   );
@@ -4221,11 +4221,24 @@ test('BCDS delivery credit is cumulative and emitted at the eight-frame send bou
 
   await client._appendDataStreamBytes(
     streamIndex,
-    makeLengthPrefixedFrame(u8(8)),
+    makeLengthPrefixedFrame(u8(16)),
     token,
   );
-  assert.deepEqual(progress, [{ type: 'media_progress', delivered_frames: 8 }]);
-  assert.equal(client.getStats().wtMediaFramesDelivered, 8);
+  assert.deepEqual(progress, [{ type: 'media_progress', delivered_frames: 16 }]);
+  assert.equal(client.getStats().wtMediaFramesDelivered, 16);
+});
+
+test('BLO-70565: sustained delivery keeps media_progress under 100 messages per second', async () => {
+  const { client, streamIndex, token } = makeAppendHarness();
+  let messages = 0;
+  client._sendControl = () => { messages++; return true; };
+  // 1440 frames is one second at the ~1440 frames/s seen on the Pixel (180 msgs/s at batch 8).
+  const frames = new Uint8Array(
+    Array.from({ length: 1440 }, (_, v) => Array.from(makeLengthPrefixedFrame(u8(v & 0xff)))).flat(),
+  );
+  await client._appendDataStreamBytes(streamIndex, frames, token);
+  assert.ok(messages <= 100, `${messages} progress messages for 1440 frames`);
+  assert.ok(messages >= 1440 / 32, 'credit must still flow at least every 32 frames (server resumes at 32 outstanding)');
 });
 
 test('partial BCDS delivery credit flushes after a bounded delay and is cancelled by epoch reset', async () => {
