@@ -32,6 +32,11 @@ const POLL_LOCK_RETRY_MS = 1200;
 const SUBSCRIBE_TIMEOUT = 10000;
 const UNSUBSCRIBE_TIMEOUT = 5000;
 const WT_CONTROL_WRITE_TIMEOUT_MS = 5000;
+// A stalled telemetry-only write (media_progress/keepalive/diagnostics) is
+// tolerated this long while nothing else waits behind it: the queue already
+// coalesces, so waiting loses nothing, whereas a forced reconnect costs ~1.5 s
+// of data every time (BLO-70563: 55 drops in 591 s on a Pixel).
+const WT_CONTROL_TELEMETRY_STALL_MS = 30000;
 
 /**
  * MMTP `packet_id` of the signaling flow, reserved by ISO/IEC 23008-1
@@ -845,7 +850,7 @@ function generateRequestId() {
   return `req_${Date.now()}_${Math.random().toString(36).substring(2, 11)}`;
 }
 
-async function writeControlFrameWithDeadline(writer, frame) {
+async function writeControlFrameWithDeadline(writer, frame, canKeepWaiting = () => false) {
   let timeoutId;
   let write;
   try {
@@ -854,11 +859,18 @@ async function writeControlFrameWithDeadline(writer, frame) {
     write = Promise.reject(error);
   }
   const deadline = new Promise((_, reject) => {
-    timeoutId = setTimeout(() => {
+    let waited = 0;
+    const tick = () => {
+      waited += WT_CONTROL_WRITE_TIMEOUT_MS;
+      if (waited < WT_CONTROL_TELEMETRY_STALL_MS && canKeepWaiting()) {
+        timeoutId = setTimeout(tick, WT_CONTROL_WRITE_TIMEOUT_MS);
+        return;
+      }
       const error = new Error('Bridge control write timeout');
       error.code = 'control-write-timeout';
       reject(error);
-    }, WT_CONTROL_WRITE_TIMEOUT_MS);
+    };
+    timeoutId = setTimeout(tick, WT_CONTROL_WRITE_TIMEOUT_MS);
   });
 
   try {
@@ -6404,7 +6416,10 @@ export class BridgeClient {
           this._debugStats.wtMediaProgressMessagesSent++;
           this._debugStats.wtLastMediaProgressAt = Date.now();
         }
-        await writeControlFrameWithDeadline(writer, frame);
+        // Keep waiting only for a telemetry write with no request queued behind it.
+        await writeControlFrameWithDeadline(writer, frame, () =>
+          entry.telemetry !== undefined &&
+          this._controlWriteQueue.every((queued) => queued.telemetry !== undefined));
         // Confirmed ON THE WIRE, as distinct from the `wtControlMessagesSent`
         // above, which counts frames handed to a writer that may be errored.
         // Generation-guarded so a write resolving after a reconnect cannot
