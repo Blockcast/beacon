@@ -4908,8 +4908,11 @@ test('a stalled control write retires the transport and schedules reconnect', as
   await Promise.resolve();
   await Promise.resolve();
 
-  t.mock.timers.tick(WRITE_TIMEOUT_MS);
-  for (let i = 0; i < 12; i++) await Promise.resolve();
+  // The in-flight frame is telemetry, so it gets the longer stall bound (BLO-70563).
+  for (let ms = 0; ms < 30000; ms += WRITE_TIMEOUT_MS) {
+    t.mock.timers.tick(WRITE_TIMEOUT_MS);
+    for (let i = 0; i < 12; i++) await Promise.resolve();
+  }
 
   assert.equal(client._datagramCapabilityTimer, null, 'disconnect stops capability retries');
   assert.equal(client.getStats().wtControlWriteErrors, 1);
@@ -8266,4 +8269,28 @@ test('an explicit mc_bridge page never arms the deferred sweep (BLO-43633)', asy
   } finally {
     controller.stop();
   }
+});
+
+test('BLO-70563: a stalled media_progress write does not force a reconnect until a request waits or 30 s pass', async (t) => {
+  const client = new BridgeClient();
+  let disconnects = 0;
+  client._handleDisconnect = () => { disconnects++; };
+  client.connected = true;
+  client._transport = 'webtransport';
+  client._bidiWriter = { write: () => new Promise(() => {}) };
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+
+  client._sendControl({ type: 'media_progress', delivered_frames: 1 });
+  for (let i = 0; i < 100; i++) client._sendControl({ type: 'media_progress', delivered_frames: 2 + i });
+  t.mock.timers.tick(5000);
+  for (let k = 0; k < 10; k++) await Promise.resolve();
+  t.mock.timers.tick(5000);
+  for (let k = 0; k < 10; k++) await Promise.resolve();
+  assert.equal(disconnects, 0, 'progress back-pressure alone is not a reconnect');
+  assert.equal(client._controlWriteQueue.length, 1, 'progress stays coalesced');
+
+  client._sendControl({ type: 'subscribe', request_id: 's1', group: '232.1.1.60', port: 8000 });
+  t.mock.timers.tick(5000);
+  for (let k = 0; k < 10; k++) await Promise.resolve();
+  assert.equal(disconnects, 1, 'a request stuck behind the stall still retires the session');
 });
