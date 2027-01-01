@@ -4648,7 +4648,7 @@ test('datagram-only media still reports progress carrying a dg block', async () 
   };
 
   const reading = client._readIncomingDatagrams();
-  for (let i = 0; i < 8; i++) source.enqueue(new Uint8Array([i]));
+  for (let i = 0; i < 16; i++) source.enqueue(new Uint8Array([i]));
   source.close();
   await reading;
 
@@ -4660,14 +4660,14 @@ test('datagram-only media still reports progress carrying a dg block', async () 
   //    Capability is announced up front with rx: 0.
   assert.deepEqual(progress, [
     { type: 'media_progress', delivered_frames: 0, dg: datagramProgress(0) },
-    { type: 'media_progress', delivered_frames: 0, dg: datagramProgress(8) },
+    { type: 'media_progress', delivered_frames: 0, dg: datagramProgress(16) },
   ]);
-  assert.equal(client._datagramFramesReceived, 8);
+  assert.equal(client._datagramFramesReceived, 16);
   // The ENQUEUED counter is what a stubbed `_sendControl` can establish.
   // `_datagramFramesReported` only advances when a write RESOLVES, which needs
   // a real writer — see 'a rejected progress frame does not report its own
   // progress'.
-  assert.equal(client._datagramFramesEnqueued, 8);
+  assert.equal(client._datagramFramesEnqueued, 16);
 });
 
 test('datagram reader close flushes short batch before capability teardown', async () => {
