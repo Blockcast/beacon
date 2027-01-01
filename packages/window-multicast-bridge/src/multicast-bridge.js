@@ -339,7 +339,11 @@ const WT_STREAM_METADATA_RECEIVE_TIME_ORIGIN_BYTES = 8;
 // Match the IWA service worker's media send batch. The cumulative progress
 // message is application credit: it is emitted only after Chrome has read and
 // dispatched each BCDS frame, rather than when Quinn merely ACKs its bytes.
-const WT_MEDIA_PROGRESS_BATCH_FRAMES = 8;
+// 16, not 8 (BLO-70565): on the Pixel the page sent ~180 progress frames/s and a
+// control write stalled past 5 s every ~11 s. The server's credit window is 64
+// outstanding frames (resume at 32, pim-multicast-gateway socket-worker.js), so 16
+// halves the message rate and still leaves 48 frames of slack. Do not go above 32.
+const WT_MEDIA_PROGRESS_BATCH_FRAMES = 16;
 // Flush a short final batch without emitting one control frame per browser
 // task. Continuous traffic still reports immediately at the batch boundary.
 const WT_MEDIA_PROGRESS_MAX_WAIT_MS = 25;
